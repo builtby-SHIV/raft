@@ -71,11 +71,13 @@ export function termHue(term: number): number {
 }
 
 export function termColor(term: number, alpha = 1): string {
-  return `hsla(${termHue(term)}, 88%, 63%, ${alpha})`;
+  return `hsla(${termHue(term)}, 82%, 66%, ${alpha})`;
 }
 
+// On the dark stage, "soft" is a low-alpha wash rather than an opaque pastel,
+// so the bright term text stays readable on top of it.
 export function termSoftColor(term: number, alpha = 0.14): string {
-  return `hsla(${termHue(term)}, 82%, 58%, ${alpha})`;
+  return `hsla(${termHue(term)}, 72%, 56%, ${alpha * 0.3})`;
 }
 
 export function plural(count: number, singular: string, pluralForm?: string) {

@@ -2,9 +2,12 @@
 
 import { useEffect, useRef } from "react";
 
+import { RefreshCw, Terminal, X } from "lucide-react";
+
 import type { NodeView, ProcessLogLine } from "@/lib/types";
-import { formatClock } from "@/lib/format";
-import { RefreshIcon, TerminalIcon, XIcon } from "./icons";
+import { Button } from "./ui/button";
+import { Badge } from "./ui/badge";
+import { TerminalLog } from "./ui/terminal-log";
 
 interface LogModalProps {
   view: NodeView | null;
@@ -39,78 +42,101 @@ export function LogModal({
     }
   }, [lines]);
 
+  useEffect(() => {
+    if (!view) return;
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = previous;
+    };
+  }, [view]);
+
   if (!view) {
     return null;
   }
 
   return (
-    <div className="modal-backdrop" role="presentation" onClick={onClose}>
+    <div
+      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-[rgba(0,0,0,0.55)] p-4 backdrop-blur-[2px]"
+      role="presentation"
+      onClick={onClose}
+    >
       <div
-        className="modal"
+        className="animate-dialog-in flex h-[min(720px,calc(100vh-3rem))] w-[min(980px,calc(100vw-2rem))] flex-col overflow-hidden rounded-xl border border-line bg-paper shadow-[0_24px_80px_-16px_rgba(0,0,0,0.7)]"
         role="dialog"
         aria-modal="true"
         aria-label={`${view.config.name} process logs`}
         onClick={(event) => event.stopPropagation()}
       >
-        <header className="modal-head">
-          <div className="modal-title">
-            <TerminalIcon className="icon-md" />
-            <div>
-              <h2>{view.config.name} process</h2>
-              <p>
-                {view.process.phase} · pid {view.process.pid ?? "—"} · tcp :{view.config.tcpPort}
+        <header className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-md bg-sidebar text-ink-2">
+              <Terminal size={15} strokeWidth={1.9} aria-hidden />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-mono text-[14px] font-semibold text-ink">
+                  {view.config.name} process
+                </h2>
+                <Badge
+                  tone={
+                    view.process.phase === "crashed"
+                      ? "red"
+                      : view.process.phase === "running"
+                        ? "green"
+                        : "neutral"
+                  }
+                >
+                  {view.process.phase}
+                </Badge>
+                <span className="font-mono text-[10.5px] text-faint">
+                  pid {view.process.pid ?? "—"} · tcp :{view.config.tcpPort}
+                </span>
+              </div>
+              <p className="mt-1 truncate font-mono text-[10.5px] text-muted">
+                raftnode -id {view.config.id} -http :{view.config.httpPort} -tcp
+                :{view.config.tcpPort} -role {view.config.role}
               </p>
             </div>
           </div>
-          <div className="modal-actions">
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {view.state ? (
+              <span className="mr-1 hidden font-mono text-[10px] text-faint sm:inline">
+                term {view.state.node.term} · commit{" "}
+                {view.state.node.commitIndex} · last {view.state.node.lastIndex}
+              </span>
+            ) : null}
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={onRefresh}
               disabled={loading}
             >
-              <RefreshIcon className={`icon-sm ${loading ? "spin" : ""}`} />
-              refresh
-            </button>
-            <button
-              type="button"
-              className="btn-icon"
+              <RefreshCw
+                size={13}
+                className={loading ? "animate-spin" : undefined}
+              />
+              Refresh
+            </Button>
+            <Button
+              variant="ghost"
+              size="iconSm"
               onClick={onClose}
               aria-label="Close logs"
             >
-              <XIcon />
-            </button>
+              <X size={15} />
+            </Button>
           </div>
         </header>
 
-        <div className="modal-meta">
-          <span>command: raftnode -id {view.config.id} -http :{view.config.httpPort} -tcp :{view.config.tcpPort} -role {view.config.role}</span>
-          {view.state && (
-            <span>
-              term {view.state.node.term} · commit {view.state.node.commitIndex} · last{" "}
-              {view.state.node.lastIndex}
-            </span>
-          )}
-        </div>
-
-        <div className="terminal" ref={scrollRef}>
-          {lines.length === 0 ? (
-            <div className="terminal-empty">
-              {loading ? "loading process output…" : "No output captured yet."}
-            </div>
-          ) : (
-            lines.map((line, index) => (
-              <div
-                key={`${line.t}-${index}`}
-                className={`terminal-line ${line.stream === "stderr" ? "is-stderr" : ""}`}
-              >
-                <span className="terminal-time">{formatClock(line.t)}</span>
-                <span className="terminal-stream">{line.stream === "stderr" ? "err" : "out"}</span>
-                <span className="terminal-text">{line.text}</span>
-              </div>
-            ))
-          )}
-        </div>
+        <TerminalLog
+          title={`${view.config.name.toLowerCase()} · stdout / stderr`}
+          status={view.process.phase}
+          lines={lines}
+          loading={loading}
+          bodyRef={scrollRef}
+        />
       </div>
     </div>
   );

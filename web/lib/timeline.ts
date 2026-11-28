@@ -218,6 +218,28 @@ export function diffCluster(
       });
     }
 
+    // Snapshot compaction or installation advances the snapshot boundary.
+    const snapshotIndex = node.snapshot?.lastIncludedIndex ?? 0;
+    const previousSnapshotIndex = before.snapshot?.lastIncludedIndex ?? 0;
+    if (snapshotIndex > previousSnapshotIndex) {
+      const action = node.node.role === "leader" ? "created" : "installed";
+      events.push({
+        id: makeId([
+          "snapshot",
+          view.config.id,
+          node.node.instanceId,
+          snapshotIndex,
+        ]),
+        time: now,
+        nodeId: view.config.id,
+        category: "replication",
+        type: "snapshot.installed",
+        title: `${view.config.name} ${action} snapshot through index ${snapshotIndex}`,
+        detail: `term ${node.snapshot?.lastIncludedTerm ?? 0} · log starts after #${snapshotIndex}`,
+        term: node.snapshot?.lastIncludedTerm ?? node.node.term,
+      });
+    }
+
     // Commit index advances.
     if (node.node.commitIndex > before.node.commitIndex) {
       const delta = node.node.commitIndex - before.node.commitIndex;

@@ -2,8 +2,13 @@
 
 import { useMemo } from "react";
 
+import { Crown, Database } from "lucide-react";
+
 import type { NodeView } from "@/lib/types";
 import { truncate } from "@/lib/format";
+import { cn } from "@/lib/cn";
+import { Badge } from "./ui/badge";
+import { EmptyState, SectionHeading } from "./ui/section";
 
 interface KeyValueMatrixProps {
   nodes: NodeView[];
@@ -31,54 +36,70 @@ export function KeyValueMatrix({ nodes, leaderId }: KeyValueMatrixProps) {
           ? kv[key]
           : undefined;
       });
-      const present = values.filter((value): value is string => value !== undefined);
+      const present = values.filter(
+        (value): value is string => value !== undefined,
+      );
       const distinct = new Set(present);
       return {
         key,
         values,
-        mismatch: distinct.size > 1 || present.length !== orderedNodes.length,
+        mismatch:
+          distinct.size > 1 || present.length !== orderedNodes.length,
       };
     });
     return { keys: sortedKeys, rows: mapped };
   }, [orderedNodes]);
 
   return (
-    <section className="panel kv-panel" aria-labelledby="kv-title">
-      <div className="panel-head">
-        <div>
-          <h2 id="kv-title" className="panel-title">
-            State machine
-          </h2>
-          <p className="panel-subtitle">
-            Values applied from the committed log. Followers can lag behind the
-            leader until the next AppendEntries batch.
-          </p>
-        </div>
-        <span className="counter-badge">{keys.length} keys</span>
+    <section
+      id="state"
+      aria-labelledby="kv-title"
+      className="scroll-mt-20 overflow-hidden rounded-lg border border-line bg-paper"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3 p-4 sm:p-5">
+        <SectionHeading
+          id="kv-title"
+          icon={<Database size={14} strokeWidth={1.9} />}
+          title="State machine"
+          description="Values applied from the committed log. Followers can lag behind the leader until the next AppendEntries batch."
+        />
+        <Badge tone="neutral">{keys.length} keys</Badge>
       </div>
 
       {keys.length === 0 ? (
-        <div className="empty-state">
-          <strong>No committed keys.</strong>
-          <span>
-            PUT a key and it will appear here after a majority acknowledges it.
-          </span>
+        <div className="px-4 pb-4 sm:px-5 sm:pb-5">
+          <EmptyState
+            title="No committed keys"
+            description="PUT a key and it will appear here after a majority acknowledges it."
+          />
         </div>
       ) : (
-        <div className="matrix-scroll kv-scroll">
-          <table className="data-table kv-matrix">
-            <thead>
-              <tr>
-                <th className="kv-key-col">key</th>
+        <div className="max-h-[360px] overflow-auto border-t border-line">
+          <table
+            aria-label="State machine values by node"
+            className="w-full min-w-[720px] border-collapse text-left text-[12.5px]"
+          >
+            <thead className="sticky top-0 z-20 bg-sidebar">
+              <tr className="text-[10.5px] text-muted">
+                <th className="sticky left-0 z-30 min-w-[150px] bg-sidebar px-3 py-2 text-left font-medium">
+                  Key
+                </th>
                 {orderedNodes.map((view) => {
                   const isLeader = view.config.id === leaderId;
                   return (
-                    <th key={view.config.id} className="kv-node-col">
-                      <span className="th-node">
-                        {isLeader && <span className="mini-star">★</span>}
-                        {view.config.name}
+                    <th
+                      key={view.config.id}
+                      className="min-w-[118px] px-3 py-2 text-left font-medium"
+                    >
+                      <span className="flex items-center gap-1 text-[11px] text-ink-2">
+                        {isLeader ? (
+                          <Crown size={11} className="text-yellow" />
+                        ) : null}
+                        <span className="font-mono font-semibold">
+                          {view.config.name}
+                        </span>
                       </span>
-                      <span className="th-sub">
+                      <span className="mt-0.5 block font-mono text-[9.5px] font-normal text-faint">
                         {view.state?.node.kvCount ?? 0} keys
                       </span>
                     </th>
@@ -90,15 +111,24 @@ export function KeyValueMatrix({ nodes, leaderId }: KeyValueMatrixProps) {
               {rows.map((row) => (
                 <tr
                   key={row.key}
-                  className={row.mismatch ? "kv-row-mismatch" : undefined}
+                  className={cn(
+                    "group border-t border-line transition-colors hover:bg-sidebar/60",
+                    row.mismatch && "bg-yellow-soft/20",
+                  )}
                 >
-                  <td className="kv-key-col">
-                    <span className="kv-key mono">{row.key}</span>
-                    {row.mismatch && (
-                      <span className="stale-tag" title="Nodes disagree about this key">
+                  <td className="sticky left-0 z-10 bg-paper px-3 py-2 transition-colors group-hover:bg-sidebar">
+                    <span className="font-mono text-[10.5px] text-ink">
+                      {row.key}
+                    </span>
+                    {row.mismatch ? (
+                      <Badge
+                        tone="yellow"
+                        className="ml-1.5"
+                        title="Nodes disagree about this key"
+                      >
                         diverged
-                      </span>
-                    )}
+                      </Badge>
+                    ) : null}
                   </td>
                   {orderedNodes.map((view, index) => {
                     const value = row.values[index];
@@ -106,7 +136,8 @@ export function KeyValueMatrix({ nodes, leaderId }: KeyValueMatrixProps) {
                       leaderId !== null
                         ? row.values[
                             orderedNodes.findIndex(
-                              (candidate) => candidate.config.id === leaderId,
+                              (candidate) =>
+                                candidate.config.id === leaderId,
                             )
                           ]
                         : undefined;
@@ -117,21 +148,20 @@ export function KeyValueMatrix({ nodes, leaderId }: KeyValueMatrixProps) {
                     return (
                       <td
                         key={view.config.id}
-                        className={`kv-cell ${
+                        className={cn(
+                          "px-3 py-2 font-mono text-[10.5px]",
                           value === undefined
-                            ? "missing"
+                            ? "text-faint"
                             : stale
-                              ? "stale"
-                              : "present"
-                        }`}
+                              ? "bg-yellow-soft/40 text-yellow-ink"
+                              : "text-ink-2",
+                        )}
                         title={value ?? "key not present"}
                       >
                         {value === undefined ? (
-                          <span className="kv-absent">∅</span>
+                          <span className="text-faint/70">∅</span>
                         ) : (
-                          <span className="kv-value mono">
-                            {truncate(value, 18)}
-                          </span>
+                          truncate(value, 18)
                         )}
                       </td>
                     );

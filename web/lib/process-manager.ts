@@ -41,8 +41,14 @@ const globalStore = globalThis as unknown as {
   __raftDemoManager?: ManagerState;
 };
 
-const SOURCE_DIRS = ["raft", "proto", "storage"];
-const SOURCE_FILES = ["main.go", "go.mod", "go.sum"];
+// Paths are relative to the repository root; `go build` runs in backend/.
+const SOURCE_DIRS = [
+  "backend/raft",
+  "backend/proto",
+  "backend/storage",
+  "backend/httpapi",
+];
+const SOURCE_FILES = ["backend/main.go", "backend/go.mod", "backend/go.sum"];
 
 function sleep(ms: number) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -259,7 +265,7 @@ async function ensureBinary(force = false): Promise<string> {
 
     try {
       await execFileAsync("go", ["build", "-o", state.binaryPath, "."], {
-        cwd: state.root,
+        cwd: path.join(state.root, "backend"),
         timeout: 180_000,
         windowsHide: true,
         maxBuffer: 20 * 1024 * 1024,

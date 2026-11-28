@@ -2,12 +2,15 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { Loader2, TriangleAlert } from "lucide-react";
+
 import type {
   ClusterView,
   CommandResult,
   ProcessLogLine,
   TimelineEvent,
 } from "@/lib/types";
+import { summarizeReplication } from "@/lib/replication";
 import {
   collectBackendEvents,
   diffCluster,
@@ -21,6 +24,9 @@ import { KeyValueMatrix } from "./kv-matrix";
 import { LogMatrix } from "./log-matrix";
 import { LogModal } from "./log-modal";
 import { NodeCard } from "./node-card";
+import { TopBar } from "./top-bar";
+import { Toast } from "./ui/toast";
+import { Callout } from "./ui/section";
 
 type HeaderAction =
   | "startAll"
@@ -37,6 +43,24 @@ interface ToastState {
 
 const SEED_COLORS = ["teal", "amber", "pink", "violet", "sky"];
 
+const HINTS = [
+  {
+    num: "01",
+    title: "Seed entries",
+    body: "Watch each PUT land in the log matrix, then turn solid once a quorum commits it.",
+  },
+  {
+    num: "02",
+    title: "Kill a follower",
+    body: "Keep writing, then restart it — its column catches up from the leader's next AppendEntries.",
+  },
+  {
+    num: "03",
+    title: "Route to a follower",
+    body: "See the leader-only rejection, or kill N1 and watch writes stop.",
+  },
+];
+
 export function Dashboard() {
   const [cluster, setCluster] = useState<ClusterView | null>(null);
   const clusterRef = useRef<ClusterView | null>(null);
@@ -52,6 +76,7 @@ export function Dashboard() {
   const [logNodeId, setLogNodeId] = useState<number | null>(null);
   const [logLines, setLogLines] = useState<ProcessLogLine[]>([]);
   const [logsLoading, setLogsLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const autoStartRef = useRef(false);
 
   const notify = useCallback(
@@ -200,6 +225,24 @@ export function Dashboard() {
     return () => clearTimeout(timer);
   }, [toast]);
 
+  // ⌘K / Ctrl+K jumps to the timeline search. This used to live in the
+  // sidebar; it stays available now that the sidebar is gone.
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        document
+          .getElementById("timeline")
+          ?.scrollIntoView({ behavior: "smooth", block: "start" });
+        window.setTimeout(() => {
+          document.getElementById("event-search")?.focus();
+        }, 320);
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const loadLogs = useCallback(async (nodeId: number) => {
     setLogsLoading(true);
     try {
@@ -273,6 +316,13 @@ export function Dashboard() {
     },
     [runAction],
   );
+
+  const handleRefreshClick = useCallback(() => {
+    setRefreshing(true);
+    void refresh().finally(() => {
+      window.setTimeout(() => setRefreshing(false), 400);
+    });
+  }, [refresh]);
 
   const sendCommand = useCallback(
     async (
@@ -372,121 +422,141 @@ export function Dashboard() {
   }, [seeding, sendCommand]);
 
   const nodes = cluster?.nodes ?? [];
-  const leaderId = cluster?.leaderId ?? null;
-  const leaderView = nodes.find((node) => node.config.id === leaderId);
-  const leaderLastIndex = leaderView?.state?.node.lastIndex ?? 0;
-  const aliveCount = nodes.filter(
-    (node) =>
-      node.process.phase === "running" || node.process.phase === "starting",
-  ).length;
-  const syncedCount = leaderId
-    ? nodes.filter(
-        (node) =>
-          node.config.id !== leaderId &&
-          node.state !== null &&
-          node.process.phase === "running" &&
-          node.state.node.lastIndex === leaderLastIndex,
-      ).length
-    : 0;
+  const replication = summarizeReplication(cluster);
+  const leaderId = replication.leaderId;
+  const leaderLastIndex = replication.leaderLastIndex;
+  const leaderCommitIndex = replication.leaderCommitIndex;
+  const aliveCount = replication.aliveCount;
+  const syncedCount = replication.inSyncCount;
   const now = cluster?.generatedAt ?? Date.now();
   const logView =
     cluster?.nodes.find((node) => node.config.id === logNodeId) ?? null;
 
   return (
-    <main className="app-shell">
-      <ClusterHeader
+    <div className="min-h-screen bg-paper">
+      <TopBar
         cluster={cluster}
-        aliveCount={aliveCount}
-        syncedCount={syncedCount}
-        busy={busy}
-        onAction={handleHeaderAction}
+        refreshing={refreshing}
+        onRefresh={handleRefreshClick}
       />
 
-      {bootError && (
-        <div className="error-banner" role="alert">
-          <strong>cluster manager:</strong> {bootError}
-        </div>
-      )}
+      <main className="mx-auto w-full max-w-[1240px] flex-1 px-4 pt-7 pb-14 sm:px-8">
+          <ClusterHeader
+            cluster={cluster}
+            replication={replication}
+            busy={busy}
+            onAction={handleHeaderAction}
+          />
 
-      <div className="hint-bar">
-        <div className="hint">
-          <span className="hint-num">01</span>
-          <p>
-            <b>Seed entries</b> and watch each PUT land in the log matrix, then
-            turn solid once a quorum commits it.
-          </p>
-        </div>
-        <div className="hint">
-          <span className="hint-num">02</span>
-          <p>
-            <b>Kill a follower</b>, keep writing, then restart it — its column
-            catches up from the leader&apos;s next AppendEntries.
-          </p>
-        </div>
-        <div className="hint">
-          <span className="hint-num">03</span>
-          <p>
-            <b>Route a PUT to a follower</b> to see the leader-only rejection,
-            or kill N1 and watch writes stop.
-          </p>
-        </div>
-      </div>
+          {bootError ? (
+            <Callout
+              tone="red"
+              className="mt-5"
+              icon={<TriangleAlert size={15} />}
+            >
+              <span className="font-medium">Cluster manager:</span> {bootError}
+            </Callout>
+          ) : null}
 
-      {!cluster && !bootError ? (
-        <div className="boot-state">
-          <span className="boot-spinner" aria-hidden />
-          <p>Connecting to the process manager…</p>
-        </div>
-      ) : (
-        <>
-          <section className="nodes-grid" aria-label="Cluster processes">
-            {nodes.map((view) => (
-              <NodeCard
-                key={view.config.id}
-                view={view}
-                leaderId={leaderId}
-                leaderLastIndex={leaderLastIndex}
-                busy={busy}
-                now={now}
-                onKill={handleKill}
-                onRestart={handleRestart}
-                onLogs={openLogs}
-              />
+          <div className="mt-5 grid gap-2 sm:grid-cols-3">
+            {HINTS.map((hint) => (
+              <div
+                key={hint.num}
+                className="rounded-lg border border-line bg-sidebar/50 px-3.5 py-3"
+              >
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[10px] font-semibold text-faint">
+                    {hint.num}
+                  </span>
+                  <span className="text-[12.5px] font-semibold text-ink">
+                    {hint.title}
+                  </span>
+                </div>
+                <p className="mt-1 text-[12px] leading-5 text-muted">
+                  {hint.body}
+                </p>
+              </div>
             ))}
-          </section>
-
-          <div className="workspace">
-            <div className="workspace-main">
-              <CommandPanel
-                nodes={nodes.map((node) => node.config)}
-                leaderId={leaderId}
-                aliveCount={aliveCount}
-                pendingOp={pendingOp}
-                seeding={seeding}
-                result={commandResult}
-                onSend={sendCommand}
-                onSeed={seedEntries}
-              />
-              <LogMatrix
-                nodes={nodes}
-                leaderId={leaderId}
-                quorum={cluster?.quorum ?? 3}
-              />
-              <KeyValueMatrix nodes={nodes} leaderId={leaderId} />
-            </div>
-            <EventFeed
-              events={timeline}
-              onClear={() => setTimeline([])}
-            />
           </div>
-        </>
-      )}
 
-      <footer className="app-footer">
-        <span>5 processes · HTTP 8001–8005 · TCP 7001–7005</span>
-        <span>on-disk WAL in ./data · UI polls /state every 750 ms</span>
-        <span>derived timeline · no hidden state</span>
-      </footer>
+          {!cluster && !bootError ? (
+            <div className="mt-8 flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-line-2 py-16">
+              <Loader2
+                size={18}
+                className="animate-spin text-faint"
+                aria-hidden
+              />
+              <p className="text-[13px] text-muted">
+                Connecting to the process manager…
+              </p>
+            </div>
+          ) : (
+            <>
+              <section
+                id="cluster"
+                aria-label="Cluster processes"
+                className="mt-7 scroll-mt-20"
+              >
+                <div className="mb-2.5 flex items-end justify-between gap-3">
+                  <h2 className="text-[15px] leading-6 font-semibold tracking-[-0.01em] text-ink">
+                    Processes
+                  </h2>
+                  <span className="text-[11.5px] text-faint">
+                    {aliveCount} of {nodes.length || 5} running · static
+                    membership
+                  </span>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                  {nodes.map((view) => (
+                    <NodeCard
+                      key={view.config.id}
+                      view={view}
+                      leaderId={leaderId}
+                      leaderLastIndex={leaderLastIndex}
+                      leaderCommitIndex={leaderCommitIndex}
+                      busy={busy}
+                      now={now}
+                      onKill={handleKill}
+                      onRestart={handleRestart}
+                      onLogs={openLogs}
+                    />
+                  ))}
+                </div>
+              </section>
+
+              <div className="mt-7 grid gap-5 xl:grid-cols-[minmax(0,1fr)_360px] xl:items-start">
+                <div className="flex min-w-0 flex-col gap-5">
+                  <CommandPanel
+                    nodes={nodes.map((node) => node.config)}
+                    leaderId={leaderId}
+                    aliveCount={aliveCount}
+                    pendingOp={pendingOp}
+                    seeding={seeding}
+                    result={commandResult}
+                    onSend={sendCommand}
+                    onSeed={seedEntries}
+                  />
+                  <LogMatrix
+                    nodes={nodes}
+                    leaderId={leaderId}
+                    quorum={cluster?.quorum ?? 3}
+                  />
+                  <KeyValueMatrix nodes={nodes} leaderId={leaderId} />
+                </div>
+                <EventFeed
+                  events={timeline}
+                  onClear={() => setTimeline([])}
+                />
+              </div>
+            </>
+          )}
+
+          <footer className="mt-10 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line pt-4 font-mono text-[10.5px] text-faint">
+            <span>5 processes · HTTP 8001–8005 · TCP 7001–7005</span>
+            <span>on-disk WAL in ./data</span>
+            <span className="ml-auto">/state polled every 750 ms</span>
+          </footer>
+        </main>
 
       <LogModal
         view={logView}
@@ -500,12 +570,14 @@ export function Dashboard() {
         }}
       />
 
-      {toast && (
-        <div className={`toast toast-${toast.kind}`} role="status" key={toast.id}>
-          <span className="toast-dot" />
-          {toast.message}
-        </div>
-      )}
-    </main>
+      {toast ? (
+        <Toast
+          key={toast.id}
+          kind={toast.kind}
+          message={toast.message}
+          onDismiss={() => setToast(null)}
+        />
+      ) : null}
+    </div>
   );
 }
