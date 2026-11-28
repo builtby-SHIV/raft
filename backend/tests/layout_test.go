@@ -1,4 +1,4 @@
-package storage
+package tests
 
 import (
 	"os"
@@ -6,16 +6,17 @@ import (
 	"testing"
 
 	"raft/proto"
+	"raft/storage"
 )
 
 func TestStorageLayoutKeepsWALAndSnapshotsSeparate(t *testing.T) {
 	root := t.TempDir()
-	layout := NewStorageLayout(root)
+	layout := storage.NewStorageLayout(root)
 	if err := layout.Ensure(); err != nil {
 		t.Fatalf("failed to create layout: %v", err)
 	}
 
-	wal, err := OpenWAL(root, false, 1024*1024, 10)
+	wal, err := storage.OpenWAL(root, false, 1024*1024, 10)
 	if err != nil {
 		t.Fatalf("failed to open wal: %v", err)
 	}
@@ -31,14 +32,14 @@ func TestStorageLayoutKeepsWALAndSnapshotsSeparate(t *testing.T) {
 		t.Fatalf("failed to close wal: %v", err)
 	}
 
-	if _, err := os.Stat(filepath.Join(layout.WALDir, walFileName)); err != nil {
+	if _, err := os.Stat(filepath.Join(layout.WALDir, "wal.log")); err != nil {
 		t.Fatalf("expected wal.log inside %s: %v", layout.WALDir, err)
 	}
-	if matches, _ := filepath.Glob(filepath.Join(layout.WALDir, snapshotPrefix+"*")); len(matches) != 0 {
+	if matches, _ := filepath.Glob(filepath.Join(layout.WALDir, "snapshot-"+"*")); len(matches) != 0 {
 		t.Fatalf("snapshots must not live in the WAL directory: %v", matches)
 	}
 
-	matches, err := filepath.Glob(filepath.Join(layout.SnapshotDir, snapshotPrefix+"*"))
+	matches, err := filepath.Glob(filepath.Join(layout.SnapshotDir, "snapshot-"+"*"))
 	if err != nil {
 		t.Fatalf("failed to glob snapshots: %v", err)
 	}
@@ -50,15 +51,15 @@ func TestStorageLayoutKeepsWALAndSnapshotsSeparate(t *testing.T) {
 func TestProcessStorageDirIsUniquePerProcess(t *testing.T) {
 	base := t.TempDir()
 
-	first, err := ProcessStorageDir(base, 1, ":9001")
+	first, err := storage.ProcessStorageDir(base, 1, ":9001")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	sameIDOtherPort, err := ProcessStorageDir(base, 1, ":9002")
+	sameIDOtherPort, err := storage.ProcessStorageDir(base, 1, ":9002")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	otherID, err := ProcessStorageDir(base, 2, ":9001")
+	otherID, err := storage.ProcessStorageDir(base, 2, ":9001")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

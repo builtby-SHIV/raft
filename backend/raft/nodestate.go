@@ -110,6 +110,7 @@ const (
 	nodeStateFile             = "raft_state.bin"
 	WALDirectorySuffix        = "_wal"
 	MAX_Entries        uint64 = 50
+	snapshotChunkSize         = 64 * 1024
 )
 
 func NewNodeState(
@@ -228,6 +229,8 @@ func (ns *NodeState) HydrateEntries() error {
 		}
 		ns.entries = append(ns.entries, &appendEntry{
 			data: &proto.KVPair{
+				Index:   entry.Index,
+				Term:    entry.Term,
 				Key:     entry.Key,
 				Value:   valPtr,
 				Command: entry.Command,
@@ -328,9 +331,21 @@ func (ns *NodeState) Close() error {
 func (ns *NodeState) rebuildKV() {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
-	if ns.kv == nil {
-		ns.kv = make(map[string]string)
+	ns.kv = make(map[string]string)
+	ns.appliedIndex = 0
+
+	// A compacted WAL only keeps entries after the snapshot, so restore the
+	// state machine from the snapshot body first.
+	if ns.Log != nil {
+		_, lastIncludedIndex, ch, err := ns.Log.StreamSnapshot()
+		if err == nil {
+			for pair := range ch {
+				ns.applyKVLocked(pair)
+			}
+			ns.appliedIndex = lastIncludedIndex
+		}
 	}
+
 	for _, e := range ns.entries {
 		ns.applyEntryLocked(e)
 		if e.index > ns.appliedIndex {
@@ -339,20 +354,27 @@ func (ns *NodeState) rebuildKV() {
 	}
 }
 
+func (ns *NodeState) applyKVLocked(pair *proto.KVPair) {
+	if pair == nil {
+		return
+	}
+	switch pair.GetCommand() {
+	case proto.Command_DELETE:
+		delete(ns.kv, pair.GetKey())
+	default:
+		value := ""
+		if pair.Value != nil {
+			value = *pair.Value
+		}
+		ns.kv[pair.GetKey()] = value
+	}
+}
+
 func (ns *NodeState) applyEntryLocked(e *appendEntry) {
 	if e == nil || e.data == nil {
 		return
 	}
-	switch e.data.Command {
-	case proto.Command_PUT:
-		value := ""
-		if e.data.Value != nil {
-			value = *e.data.Value
-		}
-		ns.kv[e.data.Key] = value
-	case proto.Command_DELETE:
-		delete(ns.kv, e.data.Key)
-	}
+	ns.applyKVLocked(e.data)
 }
 
 func (ns *NodeState) applyCommittedLocked() {
@@ -381,7 +403,6 @@ func (ns *NodeState) applyCommittedLocked() {
 	}
 }
 
-// failPending answers every in-flight client command with err.
 func (ns *NodeState) failPending(err error) {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
@@ -447,7 +468,7 @@ func (ns *NodeState) advanceCommitIndex() {
 	quorum := total/2 + 1
 
 	for index := lastIndex; index > ns.CommitIndex; index-- {
-		count := 1 
+		count := 1
 		for peer, matched := range ns.ls.matchIndex {
 			if isSelfAddress(ns.tp.TCPAddr, peer) {
 				continue
@@ -744,8 +765,17 @@ func (ns *NodeState) runLeader() string {
 					ns.RaftState.VotedFor = ""
 					return RoleFollower
 				}
-			case TypeInstallSnapShot:
-				if recv, ok := rp.msgRecv.(*proto.InstallSnapShotReply); ok && recv.Term > ns.RaftState.Term {
+			case TypeInstallSnapShotReply:
+				recv, ok := rp.msgRecv.(*proto.InstallSnapShotReply)
+				if !ok || recv == nil {
+					// The RPC failed before a reply was decoded. Resume the
+					// transfer from the last acknowledged offset.
+					if state := ns.ls.snapshots[rp.peer]; state != nil {
+						ns.sendSnapshotChunk(rp.peer)
+					}
+					break
+				}
+				if recv.Term > ns.RaftState.Term {
 					cfg, err := storage.GetProcessConfig(ns.cfgDir)
 					if err != nil {
 						fmt.Printf("Error in accessing data in config file %v\n", err)
@@ -937,8 +967,6 @@ func (ns *NodeState) runFollower() string {
 	}
 }
 
-const snapshotChunkSize = 64 * 1024
-
 func (ns *NodeState) beginSnapshotToPeer(addr string) (*proto.InstallSnapShotArgs, error) {
 	index, term, err := ns.Log.LatestSnapshotMetadata()
 	if err != nil {
@@ -1103,7 +1131,10 @@ func (ns *NodeState) sendAppendEntries(addr string) {
 	go ns.tp.sendToPeers(addr, TypeAppendEntries, args, ns.replyCh)
 }
 
-func (ns *NodeState) handleInstallSnapshot(recv *proto.InstallSnapShotArgs) (*proto.InstallSnapShotReply, error) {
+func (ns *NodeState) handleInstallSnapshot(recv *proto.InstallSnapShotArgs) (
+	*proto.InstallSnapShotReply,
+	error,
+) {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 
@@ -1224,6 +1255,10 @@ func (ns *NodeState) handleInstallSnapshot(recv *proto.InstallSnapShotArgs) (*pr
 		if ns.CommitIndex < recv.LastIncludedIndex {
 			ns.CommitIndex = recv.LastIncludedIndex
 		}
+		if err := ns.reloadSnapshotStateLocked(recv.LastIncludedIndex); err != nil {
+			ns.discardIncomingSnapshotLocked()
+			return reply, err
+		}
 
 		ns.resetIncomingSnapshotLocked()
 		reply.Offset = 0
@@ -1239,6 +1274,25 @@ func (ns *NodeState) resetIncomingSnapshotLocked() {
 	ns.snapshotRecvOffset = 0
 }
 
+// reloadSnapshotStateLocked replaces the in-memory state machine with the
+// contents of the snapshot that was just installed. Entries newer than the
+// snapshot remain in ns.entries and are applied when they commit.
+func (ns *NodeState) reloadSnapshotStateLocked(lastIncludedIndex uint64) error {
+	if ns.Log == nil {
+		return nil
+	}
+	_, index, ch, err := ns.Log.StreamSnapshot()
+	if err != nil {
+		return err
+	}
+	ns.kv = make(map[string]string)
+	for pair := range ch {
+		ns.applyKVLocked(pair)
+	}
+	ns.appliedIndex = max(lastIncludedIndex, index)
+	return nil
+}
+
 func (ns *NodeState) discardIncomingSnapshotLocked() {
 	if ns.snapshotTempPath != "" {
 		_ = os.Remove(ns.snapshotTempPath)
@@ -1246,14 +1300,17 @@ func (ns *NodeState) discardIncomingSnapshotLocked() {
 	ns.resetIncomingSnapshotLocked()
 }
 
-func (ns *NodeState) handleAppendEntries(recv *proto.AppendEntriesArgs) (*proto.AppendEntriesReply, error) {
+func (ns *NodeState) handleAppendEntries(recv *proto.AppendEntriesArgs) (
+	*proto.AppendEntriesReply,
+	error,
+) {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 
 	ns.refreshSnapshotMetaData()
 
 	var reply *proto.AppendEntriesReply
-	idx := ns.entries[len(ns.entries) - 1].index
+	idx := ns.lastIndexLocked()
 
 	if idx == recv.PrevLogIndex {
 		for _, entry := range recv.Entries {
@@ -1422,6 +1479,16 @@ func sendBackNow(rp *RPCEvent, msgType byte, args googleproto.Message) {
 
 func (ns *NodeState) handleLaggingFollower(recv *proto.AppendEntriesReply, rp *RPCEvent) error {
 	if len(ns.entries) == 0 {
+		if ns.ssMetaData != nil &&
+			ns.ssMetaData.lastIncludedIndex > 0 &&
+			recv.ConflictIndex <= ns.ssMetaData.lastIncludedIndex {
+			args, err := ns.beginSnapshotToPeer(rp.peer)
+			if err != nil {
+				return err
+			}
+			ns.ls.inflight[rp.peer] = true
+			sendBackNow(rp, TypeInstallSnapShot, args)
+		}
 		return nil
 	}
 	if ns.entries[0].index <= recv.ConflictIndex {

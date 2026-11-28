@@ -1,71 +1,25 @@
-package main
+package tests
 
 import (
-	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
-	"raft/raft"
+	"raft/httpapi"
+	"raft/proto"
 )
-
-func freePortAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to reserve port: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
-}
 
 // TestPutHandlerCommitsWithoutPanic guards the path that previously panicked:
 // POST /put dereferenced a nil NodeState and then read its own commit
 // notification from the shared request channel.
 func TestPutHandlerCommitsWithoutPanic(t *testing.T) {
-	peers := []string{freePortAddr(t), freePortAddr(t), freePortAddr(t)}
-
-	oldPeers := raft.DefaultPeers
-	raft.DefaultPeers = peers
-	defer func() { raft.DefaultPeers = oldPeers }()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	nodes := make([]*raft.NodeState, 0, len(peers))
-	for i, addr := range peers {
-		role := raft.RoleFollower
-		if i == 0 {
-			role = raft.RoleLeader
-		}
-		ns := raft.NewNodeState(uint64(i+1), ":0", addr, t.TempDir(), role, ctx, nil)
-		if ns == nil {
-			t.Fatalf("failed to initialize node %d", i+1)
-		}
-		go ns.Start()
-		nodes = append(nodes, ns)
-	}
-	defer func() {
-		for _, ns := range nodes {
-			_ = ns.Close()
-		}
-	}()
-
-	srv := &Server{ns: nodes[0]}
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /put", srv.add)
-	mux.HandleFunc("GET /get", srv.get)
-	mux.HandleFunc("DELETE /del", srv.delete)
-
-	ts := httptest.NewServer(mux)
+	c := newTestCluster(t, 3)
+	ts := httptest.NewServer(httpapi.NewServer(c.nodes[0].ns).Handler())
 	defer ts.Close()
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{}
 
 	resp, err := client.Post(ts.URL+"/put", "application/json", strings.NewReader(`{"Key":"alpha","Val":"beta"}`))
 	if err != nil {
@@ -75,6 +29,8 @@ func TestPutHandlerCommitsWithoutPanic(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /put status = %d, want %d", resp.StatusCode, http.StatusCreated)
 	}
+
+	c.waitValue("alpha", "beta")
 
 	getResp, err := client.Get(ts.URL + "/get?key=alpha")
 	if err != nil {
@@ -105,6 +61,8 @@ func TestPutHandlerCommitsWithoutPanic(t *testing.T) {
 		t.Fatalf("DELETE /del status = %d, want %d", delResp.StatusCode, http.StatusOK)
 	}
 
+	c.waitAbsent("alpha")
+
 	missingResp, err := client.Get(ts.URL + "/get?key=alpha")
 	if err != nil {
 		t.Fatalf("GET /get after delete: %v", err)
@@ -115,14 +73,54 @@ func TestPutHandlerCommitsWithoutPanic(t *testing.T) {
 	}
 }
 
-func TestHandlersRejectMissingNode(t *testing.T) {
-	srv := &Server{}
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /put", srv.add)
-	mux.HandleFunc("GET /get", srv.get)
-	mux.HandleFunc("DELETE /del", srv.delete)
+func TestStateHandlerExposesReplicationAndSnapshot(t *testing.T) {
+	c := newTestCluster(t, 3)
+	ts := httptest.NewServer(httpapi.NewServer(c.nodes[0].ns).Handler())
+	defer ts.Close()
 
-	ts := httptest.NewServer(mux)
+	c.mustApply(0, proto.Command_PUT, "alpha", "beta")
+	c.waitCommitCaughtUp()
+
+	resp, err := http.Get(ts.URL + "/state?limit=10")
+	if err != nil {
+		t.Fatalf("GET /state: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /state status = %d", resp.StatusCode)
+	}
+
+	var snapshot struct {
+		Node struct {
+			Role        string `json:"role"`
+			CommitIndex uint64 `json:"commitIndex"`
+			LastIndex   uint64 `json:"lastIndex"`
+		} `json:"node"`
+		Log []struct {
+			Index     uint64 `json:"index"`
+			Committed bool   `json:"committed"`
+		} `json:"log"`
+		Snapshot struct {
+			LastIncludedIndex uint64 `json:"lastIncludedIndex"`
+			LastIncludedTerm  uint64 `json:"lastIncludedTerm"`
+		} `json:"snapshot"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&snapshot); err != nil {
+		t.Fatalf("decode /state: %v", err)
+	}
+	if snapshot.Node.Role != "leader" {
+		t.Fatalf("role = %q, want leader", snapshot.Node.Role)
+	}
+	if snapshot.Node.CommitIndex == 0 || snapshot.Node.CommitIndex != snapshot.Node.LastIndex {
+		t.Fatalf("commit=%d last=%d", snapshot.Node.CommitIndex, snapshot.Node.LastIndex)
+	}
+	if len(snapshot.Log) == 0 || !snapshot.Log[len(snapshot.Log)-1].Committed {
+		t.Fatalf("expected a committed log entry in /state: %+v", snapshot.Log)
+	}
+}
+
+func TestHandlersRejectMissingNode(t *testing.T) {
+	ts := httptest.NewServer(httpapi.NewServer(nil).Handler())
 	defer ts.Close()
 
 	resp, err := http.Post(ts.URL+"/put", "application/json", strings.NewReader(`{"Key":"alpha","Val":"beta"}`))
@@ -132,5 +130,14 @@ func TestHandlersRejectMissingNode(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("POST /put status = %d, want %d", resp.StatusCode, http.StatusServiceUnavailable)
+	}
+
+	stateResp, err := http.Get(ts.URL + "/state")
+	if err != nil {
+		t.Fatalf("GET /state: %v", err)
+	}
+	_ = stateResp.Body.Close()
+	if stateResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET /state status = %d, want %d", stateResp.StatusCode, http.StatusServiceUnavailable)
 	}
 }

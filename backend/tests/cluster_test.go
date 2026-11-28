@@ -82,6 +82,14 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 // them, and starts node 1 as leader with the rest as followers.
 func newTestCluster(t *testing.T, size int) *testCluster {
 	t.Helper()
+	return newTestClusterWithPrepare(t, size, nil)
+}
+
+// newTestClusterWithPrepare is newTestCluster with a hook that runs after each
+// node's data directory is created but before the process starts. It lets a
+// test seed a WAL and snapshot to reproduce a lagging follower.
+func newTestClusterWithPrepare(t *testing.T, size int, prepare func(i int, dir string)) *testCluster {
+	t.Helper()
 
 	peers := make([]string, size)
 	for i := range peers {
@@ -100,11 +108,15 @@ func newTestCluster(t *testing.T, size int) *testCluster {
 		if i == 0 {
 			role = raft.RoleLeader
 		}
+		dir := t.TempDir()
+		if prepare != nil {
+			prepare(i, dir)
+		}
 		c.nodes = append(c.nodes, &testNode{
 			id:   uint64(i + 1),
 			role: role,
 			addr: peers[i],
-			dir:  t.TempDir(),
+			dir:  dir,
 		})
 	}
 

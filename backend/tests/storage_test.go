@@ -1,4 +1,4 @@
-package storage
+package tests
 
 import (
 	"encoding/binary"
@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"raft/proto"
+	"raft/storage"
 )
 
 func TestOpenWALAndWriteEntries(t *testing.T) {
@@ -18,7 +19,7 @@ func TestOpenWALAndWriteEntries(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	wal, err := OpenWAL(tempDir, true, 1024*1024, 10)
+	wal, err := storage.OpenWAL(tempDir, true, 1024*1024, 10)
 	if err != nil {
 		t.Fatalf("failed to open wal: %v", err)
 	}
@@ -65,7 +66,7 @@ func TestSnapshotCreationAndMetadata(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	wal, err := OpenWAL(tempDir, false, 1024*1024, 10)
+	wal, err := storage.OpenWAL(tempDir, false, 1024*1024, 10)
 	if err != nil {
 		t.Fatalf("failed to open wal: %v", err)
 	}
@@ -136,7 +137,7 @@ func TestSnapshotCrossing10000Entries(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	wal, err := OpenWAL(tempDir, false, 10*1024*1024, 100)
+	wal, err := storage.OpenWAL(tempDir, false, 10*1024*1024, 100)
 	if err != nil {
 		t.Fatalf("failed to open wal: %v", err)
 	}
@@ -189,7 +190,7 @@ func TestRepair(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	wal, err := OpenWAL(tempDir, true, 1024*1024, 10)
+	wal, err := storage.OpenWAL(tempDir, true, 1024*1024, 10)
 	if err != nil {
 		t.Fatalf("failed to open wal: %v", err)
 	}
@@ -220,7 +221,7 @@ func TestGetLastTermAndIndex(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	wal, err := OpenWAL(tempDir, false, 1024*1024, 10)
+	wal, err := storage.OpenWAL(tempDir, false, 1024*1024, 10)
 	if err != nil {
 		t.Fatalf("failed to open wal: %v", err)
 	}
@@ -292,7 +293,7 @@ func TestGetFirstTermAndIndex(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	wal, err := OpenWAL(tempDir, false, 1024*1024, 10)
+	wal, err := storage.OpenWAL(tempDir, false, 1024*1024, 10)
 	if err != nil {
 		t.Fatalf("failed to open wal: %v", err)
 	}
@@ -363,7 +364,7 @@ func TestGetEntriesFrom(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	wal, err := OpenWAL(tempDir, false, 1024*1024, 10)
+	wal, err := storage.OpenWAL(tempDir, false, 1024*1024, 10)
 	if err != nil {
 		t.Fatalf("failed to open wal: %v", err)
 	}
@@ -452,8 +453,8 @@ func TestGetEntriesFrom(t *testing.T) {
 
 	// Case 5: startIndex < snapshot lastIndex (compacted)
 	_, _, _, err = wal.GetEntriesFrom(2)
-	if err == nil || !errors.Is(err, ErrCompacted) {
-		t.Fatalf("expected ErrCompacted for index 2, got %v", err)
+	if err == nil || !errors.Is(err, storage.ErrCompacted) {
+		t.Fatalf("expected storage.ErrCompacted for index 2, got %v", err)
 	}
 }
 
@@ -464,7 +465,7 @@ func TestStreamSnapshot(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	wal, err := OpenWAL(tempDir, false, 1024*1024, 10)
+	wal, err := storage.OpenWAL(tempDir, false, 1024*1024, 10)
 	if err != nil {
 		t.Fatalf("failed to open wal: %v", err)
 	}
@@ -525,7 +526,7 @@ func TestStreamSnapshot(t *testing.T) {
 	}
 
 	// Verify streaming from a reopened WAL on disk (no path argument)
-	wal2, err := OpenWAL(tempDir, false, 1024*1024, 10)
+	wal2, err := storage.OpenWAL(tempDir, false, 1024*1024, 10)
 	if err != nil {
 		t.Fatalf("failed to reopen wal: %v", err)
 	}
