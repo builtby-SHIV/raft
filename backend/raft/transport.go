@@ -180,6 +180,12 @@ func (t *TCPTransport) sendToPeers(
 		} else {
 			err = fmt.Errorf("expected *proto.InstallSnapShotArgs, got %T", args)
 		}
+	case TypeRequestVote:
+		if a, ok := args.(*proto.RequestVoteArgs); ok {
+			reply, err = t.RequestVote(addr, a)
+		} else {
+			err = fmt.Errorf("expected *proto.RequestVoteArgs, got %T", args)
+		}
 	default:
 		err = fmt.Errorf("unknown msgType: %d", msgType)
 	}
@@ -201,6 +207,8 @@ func (t *TCPTransport) sendToPeers(
 		eventType = TypeAppendEntriesReply
 	case TypeInstallSnapShot:
 		eventType = TypeInstallSnapShotReply
+	case TypeRequestVoteReply:
+		eventType = TypeRequestVoteReply
 	}
 
 	select {
@@ -372,7 +380,7 @@ func (t *TCPTransport) SendInstallSnapshots(
 	return reply, nil
 }
 
-func (t *TCPTransport) sendToRequestVote(
+func (t *TCPTransport) replyToRequestVote(
 	addr string, 
 	msgType byte,
 	args *proto.RequestVoteArgs,

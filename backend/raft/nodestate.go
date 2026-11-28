@@ -449,46 +449,34 @@ func (ns *NodeState) termAt(index uint64) (uint64, bool) {
 			return e.term, true
 		}
 	}
+	
 	return 0, false
 }
 
 func (ns *NodeState) advanceCommitIndex() {
-	lastIndex := ns.lastIndex()
-	if lastIndex <= ns.CommitIndex {
+	matched := make([]uint64, 0, len(ns.ls.matchIndex)+1)
+	matched = append(matched, ns.lastIndex())
+	for peer, index := range ns.ls.matchIndex {
+		if !isSelfAddress(ns.tp.TCPAddr, peer) {
+			matched = append(matched, index)
+		}
+	}
+	
+	slices.Sort(matched)
+	quorum := len(matched)/2 + 1
+	commit := matched[len(matched)-quorum]
+
+	if commit <= ns.CommitIndex {
 		return
 	}
-	lastTerm, ok := ns.termAt(lastIndex)
-	if !ok || lastTerm != ns.RaftState.Term {
+	if term, ok := ns.termAt(commit); !ok || term != ns.RaftState.Term {
 		return
 	}
 
-	ns.tp.mu.RLock()
-	total := len(ns.tp.Peers) + 1 // peer maps never contain self
-	ns.tp.mu.RUnlock()
-	quorum := total/2 + 1
-
-	for index := lastIndex; index > ns.CommitIndex; index-- {
-		count := 1
-		for peer, matched := range ns.ls.matchIndex {
-			if isSelfAddress(ns.tp.TCPAddr, peer) {
-				continue
-			}
-			if matched >= index {
-				count++
-			}
-		}
-		if count < quorum {
-			continue
-		}
-
-		ns.mu.Lock()
-		if index > ns.CommitIndex {
-			ns.CommitIndex = index
-			ns.applyCommittedLocked()
-		}
-		ns.mu.Unlock()
-		return
-	}
+	ns.mu.Lock()
+	ns.CommitIndex = commit
+	ns.applyCommittedLocked()
+	ns.mu.Unlock()
 }
 
 func (ns *NodeState) InitLeaderState() {
@@ -687,8 +675,28 @@ func (ns *NodeState) run() {
 }
 
 func (ns *NodeState) runCandidate() string {
+	ns.RaftState.Term += uint64(1)
+	storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ Role: RoleCandidate, CurrentTerm: ns.RaftState.Term })
+	term, idx, err := ns.Log.GetLastTermAndIndex()
+	if err != nil {
+		fmt.Printf("Error in retrieving last log index and term %v\n", err)
+		ns.cancel()
+	}
+
+	args := &proto.RequestVoteArgs{
+		Term: ns.RaftState.Term,
+		LastLogIndex: idx,
+		LastLogTerm: term,
+	}
+
+	for addr := range ns.tp.Peers {
+		if !isSelfAddress(ns.tp.TCPAddr, addr) {
+			go ns.tp.sendToPeers(addr, TypeRequestVote, args, ns.replyCh)
+		}
+	}
+	
 	select {
-	case <-time.After(time.Second):
+	case <-ns.replyCh:
 	case <-ns.ctx.Done():
 		return ""
 	}
@@ -797,6 +805,13 @@ func (ns *NodeState) runLeader() string {
 					return RoleFollower
 				}
 				ns.handleInstallSnapshotReply(rp)
+			case TypeRequestVote:
+				recv, ok := rp.msgRecv.(*proto.RequestVoteArgs)
+				if !ok {
+					break
+				}
+
+				
 			}
 		case cmd := <-ns.ClientCh:
 			reply := cmd.Reply
@@ -848,16 +863,6 @@ func (ns *NodeState) runLeader() string {
 	}
 }
 
-func electionInterval(addr string) time.Duration {
-	multiplier := 1.0
-	if addr != "" {
-		if digit, err := strconv.ParseFloat(addr[len(addr)-1:], 32); err == nil && digit > 0 {
-			multiplier = digit
-		}
-	}
-	return time.Duration(multiplier * 2.5 * float64(time.Second))
-}
-
 func (ns *NodeState) runFollower() string {
 	interval := electionInterval(ns.tp.TCPAddr)
 	ticker := time.NewTicker(interval)
@@ -867,6 +872,7 @@ func (ns *NodeState) runFollower() string {
 		select {
 		case <-ticker.C:
 			// start election by becoming candidate
+			ticker.Stop()
 			return RoleCandidate
 		case rp := <-ns.replyCh:
 			if rp == nil {
@@ -965,6 +971,16 @@ func (ns *NodeState) runFollower() string {
 			return ""
 		}
 	}
+}
+
+func electionInterval(addr string) time.Duration {
+	multiplier := 1.0
+	if addr != "" {
+		if digit, err := strconv.ParseFloat(addr[len(addr)-1:], 32); err == nil && digit > 0 {
+			multiplier = digit
+		}
+	}
+	return time.Duration(multiplier * 2.5 * float64(time.Second))
 }
 
 func (ns *NodeState) beginSnapshotToPeer(addr string) (*proto.InstallSnapShotArgs, error) {

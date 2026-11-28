@@ -159,7 +159,6 @@ func (ns *NodeState) SubscribeEvents() (<-chan Event, func()) {
 	return ns.events.subscribe()
 }
 
-// peerList returns the registered peer addresses in a stable order.
 func (ns *NodeState) peerList() []string {
 	ns.tp.mu.RLock()
 	defer ns.tp.mu.RUnlock()
