@@ -16,7 +16,7 @@ type ProcessConfig struct {
 	HTTPPort    int    
 	TCPPort     int    
 	CurrentTerm uint64 
-	VotedFor    int64  
+	VotedFor    string  
 }
 
 func (p *ProcessConfig) UnmarshalJSON(data []byte) error {
@@ -108,7 +108,7 @@ func (p *ProcessConfig) UnmarshalJSON(data []byte) error {
 	p.HTTPPort = httpP
 	p.TCPPort = tcpP
 	p.CurrentTerm = term
-	p.VotedFor = vf
+	p.VotedFor = strconv.FormatInt(vf, 10)
 	return nil
 }
 
@@ -258,7 +258,7 @@ func LoadOrInitProcessConfig(baseDir, httpFlag, tcpFlag string, roleFlag ...stri
 		HTTPPort:    httpPort,
 		TCPPort:     tcpPort,
 		CurrentTerm: 0,
-		VotedFor:    -1,
+		VotedFor:    strconv.FormatInt(-1, 10),
 	}
 
 	if err := OverwriteProcessConfig(baseDir, cfg); err != nil {

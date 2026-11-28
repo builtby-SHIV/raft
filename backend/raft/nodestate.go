@@ -811,7 +811,15 @@ func (ns *NodeState) runLeader() string {
 					break
 				}
 
-				
+				if recv.Term < ns.RaftState.Term {
+					args := &proto.RequestVoteReply{ Term: ns.RaftState.Term, VoteGranted: false }
+					rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
+				} else {
+					args := &proto.RequestVoteReply{ Term: ns.RaftState.Term, VoteGranted: true }
+					rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
+					ns.RaftState.VotedFor = strconv.FormatUint(recv.CandidateID, 10)
+					storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ VotedFor: ns.RaftState.VotedFor })
+				}
 			}
 		case cmd := <-ns.ClientCh:
 			reply := cmd.Reply
