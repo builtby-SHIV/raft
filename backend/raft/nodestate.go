@@ -819,6 +819,13 @@ func (ns *NodeState) runLeader() string {
 					rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
 					ns.RaftState.VotedFor = strconv.FormatUint(recv.CandidateID, 10)
 					storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ VotedFor: ns.RaftState.VotedFor })
+					ns.tp.cancel()
+					ns.ls.snapshots = nil
+					ns.ls.matchIndex = nil
+					ns.ls.nextIndex = nil
+					ns.ls.pending = nil
+					ns.ls.snapshots = nil
+					return RoleFollower
 				}
 			}
 		case cmd := <-ns.ClientCh:
