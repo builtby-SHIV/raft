@@ -806,25 +806,46 @@ func (ns *NodeState) runLeader() string {
 				}
 				ns.handleInstallSnapshotReply(rp)
 			case TypeRequestVote:
+				stepDown := false
+				voteGranted := false
 				recv, ok := rp.msgRecv.(*proto.RequestVoteArgs)
 				if !ok {
 					break
 				}
 
+				term, idx, err := ns.Log.GetLastTermAndIndex()
+				if err != nil {
+					fmt.Printf("Error in retrieving last log index and term %v\n", err)
+					ns.cancel()
+				}
+
 				if recv.Term < ns.RaftState.Term {
 					args := &proto.RequestVoteReply{ Term: ns.RaftState.Term, VoteGranted: false }
 					rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
-				} else {
-					args := &proto.RequestVoteReply{ Term: ns.RaftState.Term, VoteGranted: true }
-					rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
-					ns.RaftState.VotedFor = strconv.FormatUint(recv.CandidateID, 10)
-					storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ VotedFor: ns.RaftState.VotedFor })
-					ns.tp.cancel()
+					break
+				} else if recv.Term > ns.RaftState.Term {
+					ns.RaftState.Term = recv.Term
 					ns.ls.snapshots = nil
 					ns.ls.matchIndex = nil
 					ns.ls.nextIndex = nil
 					ns.ls.pending = nil
 					ns.ls.snapshots = nil
+					stepDown = true
+					ns.tp.cancel()
+				}
+
+				candidateID := strconv.FormatUint(recv.CandidateID, 10)
+				canVote := len(ns.RaftState.VotedFor) == 0 || ns.RaftState.VotedFor == candidateID
+				if recv.LastLogIndex >= idx && recv.LastLogTerm >= term && canVote {
+					ns.RaftState.VotedFor = candidateID
+					voteGranted = true
+				}
+				storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ VotedFor: ns.RaftState.VotedFor, CurrentTerm: ns.RaftState.Term })
+
+				args := &proto.RequestVoteReply{ Term: recv.Term, VoteGranted: voteGranted }
+				rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
+
+				if stepDown {
 					return RoleFollower
 				}
 			}
@@ -979,6 +1000,24 @@ func (ns *NodeState) runFollower() string {
 				rp.sendBack <- &SendBack{
 					msgType: TypeInstallSnapShotReply,
 					msgSent: reply,
+				}
+			case TypeRequestVote:
+				recv, ok := rp.msgRecv.(*proto.RequestVoteArgs)
+				if !ok {
+					break
+				}
+	
+				if recv.Term < ns.RaftState.Term {
+					args := &proto.RequestVoteReply{ Term: ns.RaftState.Term, VoteGranted: false }
+					rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
+				} else {
+					ticker.Reset(interval)
+					args := &proto.RequestVoteReply{ Term: ns.RaftState.Term, VoteGranted: true }
+					rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
+					ns.RaftState.VotedFor = strconv.FormatUint(recv.CandidateID, 10)
+					storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ VotedFor: ns.RaftState.VotedFor })
+					ns.tp.cancel()
+					return RoleFollower
 				}
 			}
 		case <-ns.ctx.Done():
