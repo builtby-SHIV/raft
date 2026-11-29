@@ -37,11 +37,11 @@ type NodeInfo struct {
 	AppliedIndex       uint64   `json:"appliedIndex"`
 	LastIndex          uint64   `json:"lastIndex"`
 	LastTerm           uint64   `json:"lastTerm"`
-	HTTPAddr           string   `json:"httpAddr"`
-	TCPAddr            string   `json:"tcpAddr"`
-	Peers              []string `json:"peers"`
-	UptimeMs           int64    `json:"uptimeMs"`
-	LastHeartbeatMs    int64    `json:"lastHeartbeatMs"`
+	HTTPAddr           string   
+	TCPAddr            string   
+	Peers              []string 
+	UptimeMs           int64    
+	LastHeartbeatMs    int64    
 	ElectionDeadlineMs int64    `json:"electionDeadlineMs"`
 	ElectionTimeoutMs  int64    `json:"electionTimeoutMs"`
 	KVCount            int      `json:"kvCount"`
