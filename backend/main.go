@@ -167,15 +167,15 @@ func main() {
 		log.Fatalf("[startup] load or init process config: %v", err)
 	}
 
-	log.Printf("[node] id=%d  role=%s  http=%s  tcp=%s  term=%d  votedFor=%d  storage=%s",
+	log.Printf("[node] id=%d  role=%s  http=%s  tcp=%s  term=%d  votedFor=%s  storage=%s",
 		cfg.NodeID, cfg.Role, cfg.HTTPAddr, cfg.TCPAddr, procCfg.CurrentTerm, procCfg.VotedFor, layout.Root)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	raftState := &proto.RaftState{Term: procCfg.CurrentTerm}
-	if procCfg.VotedFor > 0 {
-		raftState.VotedFor = strconv.FormatInt(procCfg.VotedFor, 10)
+	if votedFor := strings.TrimSpace(procCfg.VotedFor); votedFor != "" && votedFor != "-1" && votedFor != "0" {
+		raftState.VotedFor = votedFor
 	}
 
 	ns := raft.NewNodeState(cfg.NodeID, cfg.HTTPAddr, cfg.TCPAddr, layout.Root, cfg.Role, ctx, raftState)

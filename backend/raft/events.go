@@ -18,9 +18,6 @@ func (ns *NodeState) currentTerm() uint64 {
 	return ns.term.Load()
 }
 
-// Event is a single, human-readable thing that happened inside a node. The
-// visualizer merges events from every node into one timeline so a reader can
-// follow elections and log replication step by step.
 type Event struct {
 	Seq        uint64         `json:"seq"`
 	InstanceID string         `json:"instanceId"`
@@ -30,7 +27,7 @@ type Event struct {
 	Peer       string         `json:"peer,omitempty"`
 	Message    string         `json:"message"`
 	Detail     map[string]any `json:"detail,omitempty"`
-	Time       int64          `json:"time"` // Unix milliseconds
+	Time       int64          `json:"time"`
 }
 
 type eventBus struct {

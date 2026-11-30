@@ -56,8 +56,8 @@ const HINTS = [
   },
   {
     num: "03",
-    title: "Route to a follower",
-    body: "See the leader-only rejection, or kill N1 and watch writes stop.",
+    title: "Kill the leader",
+    body: "The survivors time out, campaign in a higher term, and elect a replacement — writes resume on the new leader.",
   },
 ];
 
@@ -359,7 +359,8 @@ export function Dashboard() {
           nodeId ??
           payload.results?.find((item) => item.status === 200)?.nodeId ??
           clusterRef.current?.leaderId ??
-          1;
+          0;
+        const via = eventNode > 0 ? `N${eventNode}` : "the cluster";
         const label =
           op === "put"
             ? `PUT ${key}${value ? ` = ${value}` : ""}`
@@ -371,8 +372,8 @@ export function Dashboard() {
             makeClientEvent(
               eventNode,
               payload.ok
-                ? `${label} accepted by N${eventNode}`
-                : `${label} rejected by N${eventNode}`,
+                ? `${label} accepted by ${via}`
+                : `${label} rejected by ${via}`,
               payload.message,
               clusterRef.current?.term,
             ),
@@ -380,7 +381,7 @@ export function Dashboard() {
         );
         notify(
           payload.ok ? "ok" : "error",
-          payload.ok ? payload.message : `N${eventNode}: ${payload.message}`,
+          payload.ok ? payload.message : `${via}: ${payload.message}`,
         );
         setTimeout(() => {
           void refresh();

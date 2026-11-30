@@ -16,13 +16,13 @@ import (
 
 type Transport interface {
 	RequestVote(
-		ctx context.Context, 
-		id string, 
+		ctx context.Context,
+		id string,
 		a *proto.RequestVoteArgs,
 	) (proto.RequestVoteReply, error)
 	AppendEntries(
-		ctx context.Context, 
-		id string, 
+		ctx context.Context,
+		id string,
 		args *proto.AppendEntriesArgs,
 	) (proto.AppendEntriesReply, error)
 	BroadcastAppendEntries(args *proto.AppendEntriesArgs)
@@ -33,17 +33,17 @@ type Transport interface {
 
 // NOTE: remember to make tcp port as key fo Peers
 type TCPTransport struct {
-	HTTPAddr	string
-	TCPAddr		string
-	Peers		map[string]*peerConn
-	ctx			context.Context
-	cancel		context.CancelFunc
-	mu			sync.RWMutex
+	HTTPAddr string
+	TCPAddr  string
+	Peers    map[string]*peerConn
+	ctx      context.Context
+	cancel   context.CancelFunc
+	mu       sync.RWMutex
 }
 
 type peerConn struct {
-	conn	net.Conn
-	mu		sync.RWMutex
+	conn net.Conn
+	mu   sync.RWMutex
 }
 
 func NewTCPTransport(HTTPAddr, TCPAddr string, ctx context.Context) *TCPTransport {
@@ -67,39 +67,39 @@ func (t *TCPTransport) Add(addr string) {
 }
 
 func (t *TCPTransport) ListenLoop(addr string, rpCh chan *RPCEvent) {
-	var(
+	var (
 		listener net.Listener
-		lc net.ListenConfig
-		conn net.Conn
-		err error
+		lc       net.ListenConfig
+		conn     net.Conn
+		err      error
 	)
-	
+
 	if listener, err = lc.Listen(t.ctx, "tcp", addr); err != nil {
 		log.Fatalf("unable to start tcp connection on port %v, %v", addr, err)
 	}
-	go func(ln net.Listener) { 
-		<-t.ctx.Done(); 
-		ln.Close() 
+	go func(ln net.Listener) {
+		<-t.ctx.Done()
+		ln.Close()
 	}(listener)
 
 	backoff := 50 * time.Millisecond
 	for {
 		conn, err = listener.Accept()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) { 
-				return 
+			if errors.Is(err, net.ErrClosed) {
+				return
 			}
 			select {
 			case <-time.After(backoff):
 				fmt.Printf("Error in listening to incoming message %v\n", err)
-				if backoff < 500 * time.Millisecond {
+				if backoff < 500*time.Millisecond {
 					backoff *= 2
 				}
 				continue
 			case <-t.ctx.Done():
 				return
 			}
-		} 
+		}
 		go handleIncoming(conn, t.ctx, rpCh)
 	}
 
@@ -148,7 +148,7 @@ func (t *TCPTransport) resetPeer(peer *peerConn) {
 }
 
 func (t *TCPTransport) sendToPeers(
-	addr string, 
+	addr string,
 	msgType byte,
 	args any,
 	replyCh chan *RPCEvent,
@@ -207,16 +207,16 @@ func (t *TCPTransport) sendToPeers(
 		eventType = TypeAppendEntriesReply
 	case TypeInstallSnapShot:
 		eventType = TypeInstallSnapShotReply
-	case TypeRequestVoteReply:
+	case TypeRequestVote:
 		eventType = TypeRequestVoteReply
 	}
 
 	select {
 	case replyCh <- &RPCEvent{
-		msgType: eventType, 
-		msgRecv: reply, 
-		msgSent: msgSent, 
-		peer: addr, 
+		msgType:  eventType,
+		msgRecv:  reply,
+		msgSent:  msgSent,
+		peer:     addr,
 		sendBack: sendBack,
 	}:
 	case <-t.ctx.Done():
@@ -240,12 +240,12 @@ func (t *TCPTransport) sendToPeers(
 }
 
 func (t *TCPTransport) AppendEntries(
-	addr string, 
+	addr string,
 	args *proto.AppendEntriesArgs,
 ) (*proto.AppendEntriesReply, error) {
 	t.mu.RLock()
 	peer, exists := t.Peers[addr]
-	t.mu.RUnlock() 
+	t.mu.RUnlock()
 	if !exists {
 		return &proto.AppendEntriesReply{}, fmt.Errorf("peer %s not found", addr)
 	}
@@ -263,9 +263,9 @@ func (t *TCPTransport) AppendEntries(
 		}
 	}(t.ctx)
 
-	var(
+	var (
 		conn net.Conn
-		err error
+		err  error
 	)
 
 	if peer.conn == nil {
@@ -279,7 +279,7 @@ func (t *TCPTransport) AppendEntries(
 
 			select {
 			case <-time.After(backoff):
-				if backoff < 500 * time.Millisecond {
+				if backoff < 500*time.Millisecond {
 					backoff *= 2
 				}
 			case <-t.ctx.Done():
@@ -311,12 +311,12 @@ func (t *TCPTransport) AppendEntries(
 }
 
 func (t *TCPTransport) SendInstallSnapshots(
-	addr string, 
+	addr string,
 	args *proto.InstallSnapShotArgs,
 ) (*proto.InstallSnapShotReply, error) {
 	t.mu.RLock()
 	peer, exists := t.Peers[addr]
-	t.mu.RUnlock() 
+	t.mu.RUnlock()
 	if !exists {
 		return &proto.InstallSnapShotReply{}, fmt.Errorf("peer %s not found", addr)
 	}
@@ -334,9 +334,9 @@ func (t *TCPTransport) SendInstallSnapshots(
 		}
 	}(t.ctx)
 
-	var(
+	var (
 		conn net.Conn
-		err error
+		err  error
 	)
 
 	if peer.conn == nil {
@@ -350,7 +350,7 @@ func (t *TCPTransport) SendInstallSnapshots(
 
 			select {
 			case <-time.After(backoff):
-				if backoff < 500 * time.Millisecond {
+				if backoff < 500*time.Millisecond {
 					backoff *= 2
 				}
 			case <-t.ctx.Done():
@@ -372,7 +372,7 @@ func (t *TCPTransport) SendInstallSnapshots(
 		t.resetPeer(peer)
 		return &proto.InstallSnapShotReply{}, fmt.Errorf("Error in decoding the message %w", err)
 	}
-	
+
 	reply, ok := decodedMsg.(*proto.InstallSnapShotReply)
 	if !ok {
 		return &proto.InstallSnapShotReply{}, fmt.Errorf("expected *proto.InstallSnapShotReply, got %T", decodedMsg)
@@ -381,7 +381,7 @@ func (t *TCPTransport) SendInstallSnapshots(
 }
 
 func (t *TCPTransport) replyToRequestVote(
-	addr string, 
+	addr string,
 	msgType byte,
 	args *proto.RequestVoteArgs,
 	replyCh chan *RPCEvent,
@@ -409,12 +409,12 @@ func (t *TCPTransport) replyToRequestVote(
 }
 
 func (t *TCPTransport) RequestVote(
-	addr string, 
+	addr string,
 	args *proto.RequestVoteArgs,
 ) (*proto.RequestVoteReply, error) {
 	t.mu.RLock()
 	peer, exists := t.Peers[addr]
-	t.mu.RUnlock() 
+	t.mu.RUnlock()
 	if !exists {
 		return &proto.RequestVoteReply{}, fmt.Errorf("peer %s not found", addr)
 	}
@@ -432,9 +432,9 @@ func (t *TCPTransport) RequestVote(
 		}
 	}(t.ctx)
 
-	var(
+	var (
 		conn net.Conn
-		err error
+		err  error
 	)
 
 	if peer.conn == nil {
@@ -448,7 +448,7 @@ func (t *TCPTransport) RequestVote(
 
 			select {
 			case <-time.After(backoff):
-				if backoff < 500 * time.Millisecond {
+				if backoff < 500*time.Millisecond {
 					backoff *= 2
 				}
 			case <-t.ctx.Done():
@@ -468,6 +468,6 @@ func (t *TCPTransport) RequestVote(
 	if err != nil {
 		return &proto.RequestVoteReply{}, err
 	}
-	
+
 	return decodedMsg.(*proto.RequestVoteReply), nil
 }

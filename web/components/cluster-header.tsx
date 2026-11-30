@@ -55,6 +55,11 @@ export function ClusterHeader({
   const total = cluster?.nodes.length ?? 5;
   const quorumOk = aliveCount >= quorum;
   const allBusy = busy !== null;
+  const candidates =
+    cluster?.nodes.filter(
+      (view) => view.state?.node.role === "candidate",
+    ) ?? [];
+  const electing = leaderId === null && candidates.length > 0;
 
   return (
     <header id="overview" className="scroll-mt-20">
@@ -73,8 +78,9 @@ export function ClusterHeader({
             </Badge>
           </div>
           <p className="mt-1.5 max-w-[74ch] text-[14px] leading-6 text-muted">
-            A real five-process Raft cluster. Watch entries replicate, a quorum
-            commit them, and crashed nodes catch back up — with no hidden state.
+            A real five-process Raft cluster. Watch it elect a leader, replicate
+            entries to a quorum, and re-elect after you kill the leader — with no
+            hidden state.
           </p>
         </div>
       </div>
@@ -86,6 +92,11 @@ export function ClusterHeader({
         <Property icon={<Crown size={13} />} label="Leader">
           {leaderId ? (
             <Badge tone="yellow">N{leaderId}</Badge>
+          ) : electing ? (
+            <Badge tone="pink">
+              electing
+              {candidates.length > 1 ? ` (${candidates.length})` : "…"}
+            </Badge>
           ) : (
             <span className="text-red">none</span>
           )}

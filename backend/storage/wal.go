@@ -1025,34 +1025,37 @@ func (w *WAL) StreamSnapshot() (
 		return 0, 0, nil, fmt.Errorf("reading lastIncludedTerm: %w", err)
 	}
 
-	var snapshotEntries []*proto.KVPair
-	for {
-		var size int64
-		if err := binary.Read(file, binary.LittleEndian, &size); err != nil {
-			break
-		}
-		if size <= 0 {
-			break
-		}
-
-		data := make([]byte, size)
-		if _, err := io.ReadFull(file, data); err != nil {
-			break
-		}
-
-		var kv proto.KVPair
-		if err := googleproto.Unmarshal(data, &kv); err != nil {
-			break
-		}
-		snapshotEntries = append(snapshotEntries, &kv)
-	}
-	_ = file.Close()
 	w.lock.Unlock()
 
-	ch := make(chan *proto.KVPair)
+	ch := make(chan *proto.KVPair, 64)
 	go func() {
 		defer close(ch)
-		for _, kv := range snapshotEntries {
+		defer file.Close()
+
+		reader := bufio.NewReader(file)
+		for {
+			var size int64
+			if err := binary.Read(reader, binary.LittleEndian, &size); err != nil {
+				if !errors.Is(err, io.EOF) {
+					fmt.Printf("stream snapshot: reading entry size: %v\n", err)
+				}
+				return
+			}
+			if size <= 0 {
+				return
+			}
+
+			data := make([]byte, size)
+			if _, err := io.ReadFull(reader, data); err != nil {
+				fmt.Printf("stream snapshot: reading entry body: %v\n", err)
+				return
+			}
+
+			kv := &proto.KVPair{}
+			if err := googleproto.Unmarshal(data, kv); err != nil {
+				fmt.Printf("stream snapshot: decoding entry: %v\n", err)
+				return
+			}
 			ch <- kv
 		}
 	}()

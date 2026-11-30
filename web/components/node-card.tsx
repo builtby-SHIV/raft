@@ -127,7 +127,11 @@ export function NodeCard({
           ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-1">
-          <Badge tone={isLeader ? "yellow" : "neutral"}>{role}</Badge>
+          <Badge
+            tone={isLeader ? "yellow" : role === "candidate" ? "pink" : "neutral"}
+          >
+            {role}
+          </Badge>
           <span className="text-[9.5px] tracking-wide text-faint uppercase">
             {phaseLabel(phase)}
           </span>

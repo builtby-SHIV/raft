@@ -60,9 +60,18 @@ export async function getClusterView(limit = 250): Promise<ClusterView> {
     error: fetched[index].error,
   }));
 
-  const leaderView = nodes.find(
-    (view) => view.state?.node.role === "leader",
-  );
+  // During a handover a stale leader can still answer for a moment. Prefer the
+  // leader with the highest term so the UI follows the winner, not the loser.
+  const leaderView = nodes
+    .filter((view) => view.state?.node.role === "leader")
+    .reduce<NodeView | undefined>((best, view) => {
+      if (!best) {
+        return view;
+      }
+      return (view.state?.node.term ?? 0) > (best.state?.node.term ?? 0)
+        ? view
+        : best;
+    }, undefined);
   const leaderId = leaderView?.config.id ?? null;
 
   const terms = nodes.map((view) => view.state?.node.term ?? 0);
@@ -86,13 +95,17 @@ export async function findLeader(): Promise<LeaderLookup | null> {
   const fetched = await Promise.all(
     NODES.map((node) => fetchNodeSnapshot(node, 1)),
   );
+  let best: LeaderLookup | null = null;
   for (let index = 0; index < NODES.length; index += 1) {
     const state = fetched[index].state;
-    if (state?.node.role === "leader") {
-      return { config: NODES[index], state };
+    if (state?.node.role !== "leader") {
+      continue;
+    }
+    if (!best || state.node.term > best.state.node.term) {
+      best = { config: NODES[index], state };
     }
   }
-  return null;
+  return best;
 }
 
 export function sleep(ms: number) {

@@ -23,6 +23,7 @@ A distributed, fault-tolerant key-value store built in Go implementing core comp
 - [HTTP API Reference](#http-api-reference)
 - [Directory Structure](#directory-structure)
 - [Testing](#testing)
+- [Performance](#performance)
 
 ---
 
@@ -372,3 +373,114 @@ Run the full Go test suite covering consensus loops, snapshot streaming, log hyd
 ```bash
 go test -v ./...
 ```
+
+---
+
+## Performance
+
+End-to-end HTTP throughput and latency against a real 5-node cluster, measured
+with the load generator in
+[`backend/cmd/loadgen`](backend/cmd/loadgen/main.go).
+
+### Method
+
+- **Topology**: 5 nodes (peers `:7001`–`:7005`, HTTP `:8001`–`:8005`), one
+  leader, everything on a single host: 16 logical CPUs, 16 GB RAM, Windows,
+  Go 1.26.4 windows/amd64. Client and servers share the machine, so these
+  numbers describe the software's behaviour rather than a networked
+  deployment. (The runs below used `:9001`–`:9005` for HTTP so the dashboard's
+  default ports stayed free.)
+- **Workload**: closed loop. `c` workers, each issuing the next request as soon
+  as the previous response arrives, one request per keep-alive connection, so
+  `c` clients means `c` sockets. `GET /get?key=...` reads the leader's
+  in-memory map; `POST /put` is a full Raft round trip (WAL append + fsync,
+  replicate to a majority, commit, apply).
+- **Isolation**: fresh processes and a wiped `data/` directory for every row;
+  followers start before the leader so the term stays 0 for the whole run.
+- **Window**: 10 s per row, 1,000-key space (`bench-key-0` … `bench-key-999`),
+  no errors unless the row says otherwise.
+- **Connections**: all `c` connections are opened before the window starts,
+  paced by a dial semaphore. Windows loopback accepts only ~2,000
+  connections/second and refuses the rest, so an unpaced burst of 10,000 dials
+  fails even against a trivial Go HTTP server; the pacing is a harness detail,
+  not a server limit.
+- **Clock**: `QueryPerformanceCounter` (100 ns resolution). `time.Now` on this
+  host had ~500 µs granularity, which would round every read latency down to 0.
+- **Percentiles**: nearest-rank over every request that produced an HTTP
+  response (2xx and non-2xx alike). Client-side connect failures are counted
+  separately and excluded; there were none. Throughput counts successful
+  (2xx) requests only.
+
+### Reads (`GET /get`)
+
+| Concurrent clients | Throughput | p50 | p95 | p99 |
+|---:|---:|---:|---:|---:|
+| 1 | 8,530 req/s | 0.11 ms | 0.15 ms | 0.19 ms |
+| 10 | 61,004 req/s | 0.12 ms | 0.44 ms | 0.64 ms |
+| 100 | 116,795 req/s | 0.50 ms | 2.81 ms | 4.22 ms |
+| 1,000 | 99,165 req/s | 5.09 ms | 26.65 ms | 44.42 ms |
+| 10,000 | 62,828 req/s | 134.56 ms | 280.43 ms | 406.58 ms |
+
+### Writes (`POST /put`)
+
+| Concurrent clients | Throughput | Success | p50 | p95 | p99 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 150 req/s | 100% | 6.60 ms | 10.17 ms | 10.77 ms |
+| 10 | 255 req/s | 100% | 38.04 ms | 48.91 ms | 67.91 ms |
+| 100 | 290 req/s | 100% | 348.55 ms | 405.86 ms | 437.53 ms |
+| 1,000 | 292 req/s | 100% | 3,433.99 ms | 3,624.75 ms | 3,686.64 ms |
+| 10,000 | 147 req/s | 23.2% | 12,948 ms | 17,087 ms | 17,370 ms |
+
+The 10,000-writer row is saturated, not merely slow: 9,719 of 12,655 completed
+requests were rejected after the server's 10 s `commandTimeout`, and those
+rejections dominate the percentiles. Looking only at the 2,936 successful
+writes, p50/p95/p99 were 5,578 / 10,443 / 10,723 ms. The leader kept committing
+the accepted backlog after the measurement window (commit index 5,656; the
+slowest follower was at 5,321 when the nodes were stopped).
+
+### What the numbers show
+
+- **Reads peak around 117k req/s at 100 clients**, then fall as concurrency
+  grows: 1,000 readers contend on `ns.mu.RLock` with each other and with the
+  leader's Raft loop, which needs the write lock to apply commits. Beyond 100
+  clients p50 goes 0.5 ms → 5.1 ms → 134.6 ms while throughput drops, i.e. the
+  server is queueing, not scaling.
+- **Writes plateau at ~290/s from 10 clients upward.** Extra clients only add
+  queueing delay: p50 goes 38 ms → 349 ms → 3.4 s as clients go 10 → 100 →
+  1,000, which matches queue depth ÷ 290 per second almost exactly.
+- **The write path serialises on one in-flight AppendEntries per peer.**
+  `runLeader` proposes one client command per loop iteration
+  (`raft/nodestate.go:894`), each `WAL.WriteEntry` flushes and fsyncs
+  (`storage/wal.go:290`, opened with `enableFsync=true`), and
+  `sendAppendEntries` returns early while `inflight[addr]` is set
+  (`raft/nodestate.go:1221`), so a peer cannot receive a new AppendEntries
+  until the previous one is acknowledged. A standalone flush+fsync of 120-byte
+  records cost 0.9 ms per entry on this host; the other ~2.5 ms of the measured
+  3.4 ms per write is the RPC round trip, the follower's append, and apply.
+- **Costs grow quadratically in a burst.** `applyCommittedLocked`
+  (`raft/nodestate.go:382`) rescans the whole `entries` slice and the whole
+  `pending` map on every commit. With a queue of `n` writes that is O(n²) over
+  the run, which contributes to why 10,000 writers collapse into timeouts
+  instead of settling at a higher latency.
+- **Tail latency has a rare multi-second stall.** The 1,000- and 10,000-client
+  read runs each produced a single ~4.1 s request (max 4,126 ms / 4,160 ms)
+  while p99 stayed at 44 ms / 407 ms. It did not appear at 100 clients and we
+  did not isolate the cause.
+
+### Reproducing
+
+Start the five nodes as described in
+[Running Nodes Manually from CLI](#running-nodes-manually-from-cli), then from
+`backend/`:
+
+```bash
+# reads: seed the key space, then drive 1,000 clients for 10 s
+go run ./cmd/loadgen -url http://127.0.0.1:8001 -op get -c 1000 -d 10s -keys 1000 -seed 1000
+
+# writes
+go run ./cmd/loadgen -url http://127.0.0.1:8001 -op put -c 1000 -d 10s -keys 1000
+```
+
+`loadgen` prints one JSON line per run: throughput, success rate, outcome
+counts, and p50/p95/p99 over all completed requests plus success-only
+percentiles. Use `-c` for the client count and `-d` for the window.

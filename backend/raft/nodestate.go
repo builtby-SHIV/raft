@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -74,8 +73,8 @@ type NodeState struct {
 	statePath          string
 	tp                 *TCPTransport
 	ls                 *LeaderState
-	replyCh            chan *RPCEvent  // incoming requests from the forwarders
-	voteCh			   chan *RPCEvent
+	replyCh            chan *RPCEvent // incoming requests from the forwarders
+	voteCh             chan *RPCEvent
 	ClientCh           chan *ClientCmd // client commands
 	applyCh            chan []*proto.RaftLog
 	stopCh             chan struct{}
@@ -113,6 +112,9 @@ const (
 	WALDirectorySuffix        = "_wal"
 	MAX_Entries        uint64 = 50
 	snapshotChunkSize         = 64 * 1024
+	// Heartbeats must be much shorter than the smallest election timeout
+	// (2.5s), otherwise a follower starts an election while its leader is alive.
+	leaderHeartbeatInterval = 500 * time.Millisecond
 )
 
 func NewNodeState(
@@ -134,6 +136,11 @@ func NewNodeState(
 			Term:     0,
 			VotedFor: "",
 		}
+	}
+	// The on-disk config uses -1 (and older builds used 0) for "no vote".
+	switch raftState.VotedFor {
+	case "-1", "0":
+		raftState.VotedFor = ""
 	}
 
 	newCtx, cancel := context.WithCancel(ctx)
@@ -342,7 +349,7 @@ func (ns *NodeState) rebuildKV() {
 		_, lastIncludedIndex, ch, err := ns.Log.StreamSnapshot()
 		if err == nil {
 			for pair := range ch {
-				ns.applyKVLocked(pair)
+				ns.applyKVPair(ns.kv, pair)
 			}
 			ns.appliedIndex = lastIncludedIndex
 		}
@@ -356,19 +363,19 @@ func (ns *NodeState) rebuildKV() {
 	}
 }
 
-func (ns *NodeState) applyKVLocked(pair *proto.KVPair) {
+func (ns *NodeState) applyKVPair(kv map[string]string, pair *proto.KVPair) {
 	if pair == nil {
 		return
 	}
 	switch pair.GetCommand() {
 	case proto.Command_DELETE:
-		delete(ns.kv, pair.GetKey())
+		delete(kv, pair.GetKey())
 	default:
 		value := ""
 		if pair.Value != nil {
 			value = *pair.Value
 		}
-		ns.kv[pair.GetKey()] = value
+		kv[pair.GetKey()] = value
 	}
 }
 
@@ -376,7 +383,7 @@ func (ns *NodeState) applyEntryLocked(e *appendEntry) {
 	if e == nil || e.data == nil {
 		return
 	}
-	ns.applyKVLocked(e.data)
+	ns.applyKVPair(ns.kv, e.data)
 }
 
 func (ns *NodeState) applyCommittedLocked() {
@@ -451,7 +458,7 @@ func (ns *NodeState) termAt(index uint64) (uint64, bool) {
 			return e.term, true
 		}
 	}
-	
+
 	return 0, false
 }
 
@@ -463,7 +470,7 @@ func (ns *NodeState) advanceCommitIndex() {
 			matched = append(matched, index)
 		}
 	}
-	
+
 	slices.Sort(matched)
 	quorum := len(matched)/2 + 1
 	commit := matched[len(matched)-quorum]
@@ -615,26 +622,159 @@ func (ns *NodeState) run() {
 	ns.Start()
 }
 
-func (ns *NodeState) runCandidate() string {
-	ns.voteCh = make(chan *RPCEvent, len(ns.tp.Peers))
-	ns.RaftState.Term += uint64(1)
+func (ns *NodeState) persistRaftState(role string, term uint64, votedFor string) {
+	_ = ns.Save()
+
+	cfg, err := storage.GetProcessConfig(ns.cfgDir)
+	if err != nil || cfg == nil {
+		cfg = &storage.ProcessConfig{}
+	}
+	cfg.Role = role
+	cfg.CurrentTerm = term
+	cfg.VotedFor = votedFor
+	if err := storage.OverwriteProcessConfig(ns.cfgDir, cfg); err != nil {
+		fmt.Printf("Error persisting process config: %v\n", err)
+	}
+}
+
+func (ns *NodeState) resetElectionTimer(d time.Duration) {
+	ns.mu.Lock()
+	ns.electionTimeout = d
+	ns.electionDeadline = time.Now().Add(d)
+	ns.mu.Unlock()
+}
+
+
+func (ns *NodeState) acceptLeader(term, leaderID uint64) bool {
+	ns.mu.Lock()
+	changed := ns.Role != RoleFollower || term > ns.RaftState.Term
+	if term > ns.RaftState.Term {
+		ns.RaftState.Term = term
+		ns.RaftState.VotedFor = ""
+		ns.term.Store(term)
+	}
+	ns.Role = RoleFollower
+	ns.leaderID = leaderID
+	ns.lastHeartbeat = time.Now()
+	ns.mu.Unlock()
+
+	return changed
+}
+
+// handleRequestVoteLocked evaluates a RequestVote RPC. The caller must hold
+// ns.mu. The bool result reports whether the request moved us to a newer term.
+func (ns *NodeState) handleRequestVoteLocked(recv *proto.RequestVoteArgs) (*proto.RequestVoteReply, bool) {
+	steppedDown := false
+	if recv.Term > ns.RaftState.Term {
+		ns.RaftState.Term = recv.Term
+		ns.RaftState.VotedFor = ""
+		ns.term.Store(recv.Term)
+		// There is no known leader in a term we have not heard from.
+		ns.leaderID = 0
+		steppedDown = true
+	}
+
+	reply := &proto.RequestVoteReply{Term: ns.RaftState.Term}
+	if recv.Term < ns.RaftState.Term {
+		return reply, steppedDown
+	}
+	// A leader has already voted for itself in its own term.
+	if recv.Term == ns.RaftState.Term && ns.Role == RoleLeader {
+		return reply, steppedDown
+	}
+
+	candidateID := strconv.FormatUint(recv.CandidateID, 10)
+	canVote := ns.RaftState.VotedFor == "" || ns.RaftState.VotedFor == candidateID
+
+	var lastTerm, lastIndex uint64
+	if ns.Log != nil {
+		if term, index, err := ns.Log.GetLastTermAndIndex(); err == nil {
+			lastTerm, lastIndex = term, index
+		}
+	}
+	logCheck := recv.LastLogTerm > lastTerm ||
+		(recv.LastLogTerm == lastTerm && recv.LastLogIndex >= lastIndex)
+
+	if canVote && logCheck {
+		ns.RaftState.VotedFor = candidateID
+		reply.VoteGranted = true
+	}
+	return reply, steppedDown
+}
+
+func (ns *NodeState) becomeLeader(term uint64) {
+	ns.mu.Lock()
+	ns.Role = RoleLeader
+	ns.RaftState.Term = term
 	ns.RaftState.VotedFor = strconv.FormatUint(ns.ID, 10)
-	
-	timer := time.NewTimer(1000 * time.Millisecond)
-    defer timer.Stop()
-    
-	votes := 1
-	storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ Role: RoleCandidate, CurrentTerm: ns.RaftState.Term, VotedFor: ns.ID })
-	term, idx, err := ns.Log.GetLastTermAndIndex()
-	if err != nil {
-		fmt.Printf("Error in retrieving last log index and term %v\n", err)
-		ns.cancel()
+	ns.leaderID = ns.ID
+	ns.term.Store(term)
+	votedFor := ns.RaftState.VotedFor
+	ns.mu.Unlock()
+
+	ns.persistRaftState(RoleLeader, term, votedFor)
+	ns.emit("leader.elected", "", fmt.Sprintf("N%d won the election for term %d", ns.ID, term), map[string]any{
+		"role": RoleLeader,
+		"term": term,
+	})
+}
+
+func (ns *NodeState) stepDown(term uint64, reason string) {
+	ns.mu.Lock()
+	if term > ns.RaftState.Term {
+		ns.RaftState.Term = term
+		ns.RaftState.VotedFor = ""
+		ns.term.Store(term)
+	}
+	ns.Role = RoleFollower
+	ns.leaderID = 0
+	currentTerm := ns.RaftState.Term
+	votedFor := ns.RaftState.VotedFor
+	ns.mu.Unlock()
+
+	ns.persistRaftState(RoleFollower, currentTerm, votedFor)
+	ns.emit("role.change", "", fmt.Sprintf("N%d stepped down to follower in term %d (%s)", ns.ID, currentTerm, reason), map[string]any{
+		"role": RoleFollower,
+		"term": currentTerm,
+	})
+}
+
+func (ns *NodeState) runCandidate() string {
+	ns.voteCh = ns.replyCh
+
+	ns.mu.Lock()
+	ns.RaftState.Term += 1
+	ns.RaftState.VotedFor = strconv.FormatUint(ns.ID, 10)
+	term := ns.RaftState.Term
+	ns.Role = RoleCandidate
+	ns.leaderID = 0
+	ns.term.Store(term)
+	votedFor := ns.RaftState.VotedFor
+	ns.mu.Unlock()
+
+	timeout := electionInterval(ns.tp.TCPAddr)
+	ns.resetElectionTimer(timeout)
+	ns.persistRaftState(RoleCandidate, term, votedFor)
+	ns.emit("election.started", "", fmt.Sprintf("N%d started an election for term %d", ns.ID, term), map[string]any{
+		"role": RoleCandidate,
+		"term": term,
+	})
+
+	var lastTerm, lastIndex uint64
+	if ns.Log != nil {
+		var err error
+		lastTerm, lastIndex, err = ns.Log.GetLastTermAndIndex()
+		if err != nil {
+			fmt.Printf("Error in retrieving last log index and term %v\n", err)
+			return RoleFollower
+		}
 	}
 
 	args := &proto.RequestVoteArgs{
-		Term: ns.RaftState.Term,
-		LastLogIndex: idx,
-		LastLogTerm: term,
+		Term:         term,
+		CandidateID:  ns.ID,
+		LastLogIndex: lastIndex,
+		LastLogTerm:  lastTerm,
 	}
 
 	for addr := range ns.tp.Peers {
@@ -642,108 +782,114 @@ func (ns *NodeState) runCandidate() string {
 			go ns.tp.sendToPeers(addr, TypeRequestVote, args, ns.voteCh)
 		}
 	}
-	
-	select {
-	case rp := <-ns.voteCh:
-		switch rp.msgType {
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	votes := 1
+	quorum := len(ns.tp.Peers)/2 + 1
+	granted := make(map[string]bool)
+
+	for {
+		select {
+		case rp := <-ns.voteCh:
+			if rp == nil {
+				continue
+			}
+			switch rp.msgType {
 			case TypeRequestVoteReply:
-			recv, ok := rp.msgRecv.(*proto.RequestVoteReply)
-			if !ok {
-				break
-			}
-
-			if recv.Term > ns.RaftState.Term {
-				ns.RaftState.Term = recv.Term
-				storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ Role: RoleCandidate, CurrentTerm: ns.RaftState.Term })
-				return RoleFollower
-			}
-
-			if recv.VoteGranted {
+				recv, ok := rp.msgRecv.(*proto.RequestVoteReply)
+				if !ok || recv == nil {
+					continue
+				}
+				if recv.Term > term {
+					ns.stepDown(recv.Term, "a peer answered with a higher term")
+					return RoleFollower
+				}
+				if recv.Term != term || !recv.VoteGranted || granted[rp.peer] {
+					continue
+				}
+				granted[rp.peer] = true
 				votes += 1
-				if votes > (len(ns.tp.Peers) / 2) + 1 {
-					ns.Role = RoleLeader
-					storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ Role: ns.Role, CurrentTerm: ns.RaftState.Term })
+				if votes >= quorum {
+					ns.becomeLeader(term)
 					return RoleLeader
 				}
-			}
-			
+
 			case TypeRequestVote:
-			voteGranted := false
-			recv, ok := rp.msgRecv.(*proto.RequestVoteArgs)
-			if !ok {
-				break
-			}
-
-			if recv.Term <= ns.RaftState.Term {
-				args := &proto.RequestVoteReply{ Term: ns.RaftState.Term, VoteGranted: false }
-				rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
-			} else {
-				ns.RaftState.Term = recv.Term
-				ns.Role = RoleFollower
-				ns.RaftState.VotedFor = ""
-				
-				idx, term, err := ns.Log.GetLastTermAndIndex()
-				if err != nil {
-					fmt.Printf("Error in retrieving last log index and term %v\n", err)
-					ns.cancel()
+				recv, ok := rp.msgRecv.(*proto.RequestVoteArgs)
+				if !ok || recv == nil {
+					continue
 				}
 
-				candidateID := strconv.FormatUint(recv.CandidateID, 10)
-				logCheck := (recv.LastLogTerm > term) || (recv.LastLogTerm == term && recv.LastLogIndex >= idx)
+				ns.mu.Lock()
+				reply, steppedDown := ns.handleRequestVoteLocked(recv)
+				currentTerm := ns.RaftState.Term
+				currentVote := ns.RaftState.VotedFor
+				ns.mu.Unlock()
 
-				if logCheck {
-					voteGranted = true
-					ns.RaftState.VotedFor = candidateID
+				if steppedDown || reply.VoteGranted {
+					ns.persistRaftState(RoleFollower, currentTerm, currentVote)
 				}
-				
-				storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ 
-					Role: ns.Role, 
-					CurrentTerm: ns.RaftState.Term, 
-					VotedFor: ns.RaftState.VotedFor,
-				})
+				rp.sendBack <- &SendBack{msgType: TypeRequestVoteReply, msgSent: reply}
 
-				rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: &proto.RequestVoteReply{ Term: recv.Term, VoteGranted: voteGranted }}
+				if steppedDown {
+					ns.stepDown(recv.Term, "a peer is campaigning in a higher term")
+					return RoleFollower
+				}
 
-				return RoleFollower
-			}
-			
 			case TypeAppendEntries:
-			recv, ok := rp.msgRecv.(*proto.AppendEntriesArgs)
-			if !ok {
-				break
-			}
-			if recv.Term <= ns.RaftState.Term {
-				args := &proto.RequestVoteReply{ Term: ns.RaftState.Term, VoteGranted: false }
-				rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
-			} else {
-				ns.RaftState.Term = recv.Term
-				ns.Role = RoleFollower
-				ns.RaftState.VotedFor = ""
+				recv, ok := rp.msgRecv.(*proto.AppendEntriesArgs)
+				if !ok || recv == nil {
+					continue
+				}
+				if recv.Term < term {
+					rp.sendBack <- &SendBack{
+						msgType: TypeAppendEntriesReply,
+						msgSent: &proto.AppendEntriesReply{Term: term, Success: false},
+					}
+					continue
+				}
 
-				storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ 
-					Role: ns.Role, 
-					CurrentTerm: ns.RaftState.Term, 
-					VotedFor: ns.RaftState.VotedFor,
-				})
-
-				ns.handleAppendEntries(recv)
+				if ns.acceptLeader(recv.Term, recv.LeaderID) {
+					ns.persistRaftState(RoleFollower, ns.currentTerm(), ns.RaftState.VotedFor)
+				}
+				reply, err := ns.handleAppendEntries(recv)
+				if err != nil {
+					fmt.Printf("Error in handling appendentriesargs %v\n", err)
+					return RoleFollower
+				}
+				rp.sendBack <- &SendBack{msgType: TypeAppendEntriesReply, msgSent: reply}
 				return RoleFollower
 			}
-		}	
-	case <-ns.ctx.Done():
-		return ""
-	case <- timer.C:
-		return RoleCandidate
+
+		case <-ns.ctx.Done():
+			return ""
+		case <-timer.C:
+			ns.emit("election.timeout", "", fmt.Sprintf("N%d did not win term %d; retrying", ns.ID, term), map[string]any{
+				"term": term,
+			})
+			return RoleCandidate
+		}
 	}
-	return RoleFollower
 }
 
 func (ns *NodeState) runLeader() string {
 	ns.InitLeaderState()
 
-	interval := (time.Duration(float64(ns.ID) * 2.5)) * time.Second
+	ns.mu.Lock()
+	ns.Role = RoleLeader
+	ns.leaderID = ns.ID
+	ns.term.Store(ns.RaftState.Term)
+	ns.mu.Unlock()
+
+	interval := leaderHeartbeatInterval
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+
+	// Announce leadership immediately: the followers that voted for us are
+	// still counting down their election timers.
+	ns.formatAndSend(nil)
 
 	for {
 		select {
@@ -789,23 +935,8 @@ func (ns *NodeState) runLeader() string {
 						}
 					}
 				} else if recv.Term > ns.RaftState.Term {
-					cfg, err := storage.GetProcessConfig(ns.cfgDir)
-					if err != nil {
-						fmt.Printf("Error in accessing data in config file %v\n", err)
-						ns.tp.cancel()
-					}
-					cfg.Role = RoleFollower
-					cfg.CurrentTerm = recv.Term
-					if err := storage.OverwriteProcessConfig(ns.cfgDir, cfg); err != nil {
-						fmt.Printf("Error in overwriting data in config file %v\n", err)
-						ns.tp.cancel()
-					}
-
+					ns.stepDown(recv.Term, "a follower reported a higher term")
 					ns.failPending(ErrNotLeader)
-					ns.tp.cancel()
-					ns.Role = RoleFollower
-					ns.RaftState.Term = recv.Term
-					ns.RaftState.VotedFor = ""
 					return RoleFollower
 				}
 			case TypeInstallSnapShotReply:
@@ -819,75 +950,32 @@ func (ns *NodeState) runLeader() string {
 					break
 				}
 				if recv.Term > ns.RaftState.Term {
-					cfg, err := storage.GetProcessConfig(ns.cfgDir)
-					if err != nil {
-						fmt.Printf("Error in accessing data in config file %v\n", err)
-						ns.tp.cancel()
-					}
-					cfg.Role = RoleFollower
-					cfg.CurrentTerm = recv.Term
-					if err := storage.OverwriteProcessConfig(ns.cfgDir, cfg); err != nil {
-						fmt.Printf("Error in overwriting data in config file %v\n", err)
-						ns.tp.cancel()
-					}
-
 					delete(ns.ls.snapshots, rp.peer)
+					ns.stepDown(recv.Term, "a snapshot reply reported a higher term")
 					ns.failPending(ErrNotLeader)
-					ns.tp.cancel()
-					ns.Role = RoleFollower
-					ns.RaftState.Term = recv.Term
-					ns.RaftState.VotedFor = ""
 					return RoleFollower
 				}
 				ns.handleInstallSnapshotReply(rp)
 			case TypeRequestVote:
-				stepDown := false
-				voteGranted := false
 				recv, ok := rp.msgRecv.(*proto.RequestVoteArgs)
-				if !ok {
+				if !ok || recv == nil {
 					break
 				}
 
-				term, idx, err := ns.Log.GetLastTermAndIndex()
-				if err != nil {
-					fmt.Printf("Error in retrieving last log index and term %v\n", err)
-					ns.cancel()
+				ns.mu.Lock()
+				reply, steppedDown := ns.handleRequestVoteLocked(recv)
+				currentTerm := ns.RaftState.Term
+				currentVote := ns.RaftState.VotedFor
+				ns.mu.Unlock()
+
+				if steppedDown || reply.VoteGranted {
+					ns.persistRaftState(RoleFollower, currentTerm, currentVote)
 				}
+				rp.sendBack <- &SendBack{msgType: TypeRequestVoteReply, msgSent: reply}
 
-				if recv.Term < ns.RaftState.Term {
-					args := &proto.RequestVoteReply{ Term: ns.RaftState.Term, VoteGranted: false }
-					rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
-					break
-				} else if recv.Term > ns.RaftState.Term {
-					ns.RaftState.Term = recv.Term
-					ns.ls.snapshots = nil
-					ns.ls.matchIndex = nil
-					ns.ls.nextIndex = nil
-					ns.ls.pending = nil
-					ns.ls.snapshots = nil
-					ns.Role = RoleFollower
-					stepDown = true
-				}
-
-				candidateID := strconv.FormatUint(recv.CandidateID, 10)
-				canVote := len(ns.RaftState.VotedFor) == 0 || ns.RaftState.VotedFor == candidateID
-				logCheck := (recv.LastLogTerm > term) || (recv.LastLogTerm == term && recv.LastLogIndex >= idx)
-				
-				if logCheck && canVote {
-					ns.RaftState.VotedFor = candidateID
-					voteGranted = true
-				}
-				storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ 
-					VotedFor: ns.RaftState.VotedFor, 
-					CurrentTerm: ns.RaftState.Term,
-					Role: ns.Role,
-				})
-
-				args := &proto.RequestVoteReply{ Term: recv.Term, VoteGranted: voteGranted }
-				rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
-
-				if stepDown {
-					ns.tp.cancel()
+				if steppedDown {
+					ns.stepDown(recv.Term, "a peer is campaigning in a higher term")
+					ns.failPending(ErrNotLeader)
 					return RoleFollower
 				}
 			}
@@ -943,13 +1031,17 @@ func (ns *NodeState) runLeader() string {
 
 func (ns *NodeState) runFollower() string {
 	interval := electionInterval(ns.tp.TCPAddr)
+	ns.resetElectionTimer(interval)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
-			// start election by becoming candidate
+			// The leader went silent: start an election.
+			ns.emit("election.timeout", "", fmt.Sprintf("N%d missed the leader's heartbeat", ns.ID), map[string]any{
+				"term": ns.currentTerm(),
+			})
 			ticker.Stop()
 			return RoleCandidate
 		case rp := <-ns.replyCh:
@@ -963,121 +1055,99 @@ func (ns *NodeState) runFollower() string {
 					if rp.sendBack != nil {
 						rp.sendBack <- &SendBack{
 							msgType: TypeAppendEntriesReply,
-							msgSent: &proto.AppendEntriesReply{Term: ns.RaftState.Term},
+							msgSent: &proto.AppendEntriesReply{Term: ns.currentTerm()},
 						}
 					}
 					continue
 				}
 
-				if recv.Term < ns.RaftState.Term {
-					reply := &proto.AppendEntriesReply{
-						Term:          ns.RaftState.Term,
-						ConflictIndex: 0,
-						ConflictTerm:  0,
-						Success:       false,
+				currentTerm := ns.currentTerm()
+				if recv.Term < currentTerm {
+					rp.sendBack <- &SendBack{
+						msgType: TypeAppendEntriesReply,
+						msgSent: &proto.AppendEntriesReply{
+							Term:          currentTerm,
+							ConflictIndex: 0,
+							ConflictTerm:  0,
+							Success:       false,
+						},
 					}
-					rp.sendBack <- &SendBack{msgType: TypeAppendEntriesReply, msgSent: reply}
-				} else if recv.Term > ns.RaftState.Term {
-					cfg, err := storage.GetProcessConfig(ns.cfgDir)
-					if err != nil {
-						fmt.Printf("Error in accessing data in config file %v\n", err)
-						ns.tp.cancel()
-					}
-					cfg.CurrentTerm = recv.Term
-					if err := storage.OverwriteProcessConfig(ns.cfgDir, cfg); err != nil {
-						fmt.Printf("Error in overwriting data in config file %v\n", err)
-						ns.tp.cancel()
-					}
-
-					ticker.Reset(interval)
-					ns.RaftState.Term = recv.Term
-					reply, err := ns.handleAppendEntries(recv)
-					if err != nil {
-						fmt.Printf("Error in handling appendentriesargs %v\n", err)
-						ns.tp.cancel()
-						break
-					}
-					rp.sendBack <- &SendBack{msgType: TypeAppendEntriesReply, msgSent: reply}
-				} else {
-					ticker.Reset(interval)
-					reply, err := ns.handleAppendEntries(recv)
-					if err != nil {
-						fmt.Printf("Error in handling appendentriesargs %v\n", err)
-						ns.tp.cancel()
-						break
-					}
-					rp.sendBack <- &SendBack{msgType: TypeAppendEntriesReply, msgSent: reply}
+					continue
 				}
+
+				if ns.acceptLeader(recv.Term, recv.LeaderID) {
+					ns.persistRaftState(RoleFollower, ns.currentTerm(), ns.RaftState.VotedFor)
+				}
+				ticker.Reset(interval)
+				ns.resetElectionTimer(interval)
+
+				reply, err := ns.handleAppendEntries(recv)
+				if err != nil {
+					fmt.Printf("Error in handling appendentriesargs %v\n", err)
+					continue
+				}
+				rp.sendBack <- &SendBack{msgType: TypeAppendEntriesReply, msgSent: reply}
+
 			case TypeInstallSnapShot:
 				recv, ok := rp.msgRecv.(*proto.InstallSnapShotArgs)
 				if !ok || recv == nil {
 					if rp.sendBack != nil {
 						rp.sendBack <- &SendBack{
 							msgType: TypeInstallSnapShotReply,
-							msgSent: &proto.InstallSnapShotReply{Term: ns.RaftState.Term},
+							msgSent: &proto.InstallSnapShotReply{Term: ns.currentTerm()},
 						}
 					}
 					continue
 				}
-				if recv.Term > ns.RaftState.Term {
-					cfg, err := storage.GetProcessConfig(ns.cfgDir)
-					if err != nil {
-						fmt.Printf("Error in accessing data in config file %v\n", err)
-						ns.tp.cancel()
-					}
-					cfg.CurrentTerm = recv.Term
-					if err := storage.OverwriteProcessConfig(ns.cfgDir, cfg); err != nil {
-						fmt.Printf("Error in overwriting data in config file %v\n", err)
-						ns.tp.cancel()
+				if recv.Term >= ns.currentTerm() {
+					if ns.acceptLeader(recv.Term, recv.LeaderId) {
+						ns.persistRaftState(RoleFollower, ns.currentTerm(), ns.RaftState.VotedFor)
 					}
 				}
 				ticker.Reset(interval)
+				ns.resetElectionTimer(interval)
+
 				reply, err := ns.handleInstallSnapshot(recv)
 				if err != nil {
 					fmt.Printf("Error in handling install snapshot %v\n", err)
 				}
 				if reply == nil {
-					reply = &proto.InstallSnapShotReply{Term: ns.RaftState.Term}
+					reply = &proto.InstallSnapShotReply{Term: ns.currentTerm()}
 				}
 				rp.sendBack <- &SendBack{
 					msgType: TypeInstallSnapShotReply,
 					msgSent: reply,
 				}
+
 			case TypeRequestVote:
 				recv, ok := rp.msgRecv.(*proto.RequestVoteArgs)
-				if !ok {
-					break
+				if !ok || recv == nil {
+					continue
 				}
 
-				voteGranted := false
-				if recv.Term < ns.RaftState.Term {
-					args := &proto.RequestVoteReply{ Term: ns.RaftState.Term, VoteGranted: false }
-					rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
-				} else {
-					ns.RaftState.Term = recv.Term
-					term, idx, err := ns.Log.GetLastTermAndIndex()
-					if err != nil {
-						fmt.Printf("Error in retrieving last log index and term %v\n", err)
-						ns.cancel()
-					}
+				ns.mu.Lock()
+				reply, steppedDown := ns.handleRequestVoteLocked(recv)
+				currentTerm := ns.RaftState.Term
+				currentVote := ns.RaftState.VotedFor
+				ns.mu.Unlock()
 
-					candidateID := strconv.FormatUint(recv.CandidateID, 10)
-					canVote := len(ns.RaftState.VotedFor) == 0 || ns.RaftState.VotedFor == candidateID
-					logCheck := (recv.LastLogTerm > term) || (recv.LastLogTerm == term && recv.LastLogIndex >= idx)
-					
-					if logCheck && canVote {
-						ns.RaftState.VotedFor = candidateID
-						voteGranted = true
-					}
-					storage.OverwriteProcessConfig(ns.cfgDir, &storage.ProcessConfig{ 
-						VotedFor: ns.RaftState.VotedFor, 
-						CurrentTerm: ns.RaftState.Term,
+				if steppedDown || reply.VoteGranted {
+					ns.persistRaftState(RoleFollower, currentTerm, currentVote)
+				}
+				rp.sendBack <- &SendBack{msgType: TypeRequestVoteReply, msgSent: reply}
+
+				// Adopting a higher term must NOT restart the election timer:
+				// otherwise a candidate with a shorter log can keep bumping the
+				// term every few seconds and stop the up-to-date majority from
+				// ever timing out. Only granting a vote resets the timer, which
+				// is exactly what the Raft paper allows.
+				if reply.VoteGranted {
+					ticker.Reset(interval)
+					ns.resetElectionTimer(interval)
+					ns.emit("vote.granted", "", fmt.Sprintf("N%d voted for N%d in term %d", ns.ID, recv.CandidateID, currentTerm), map[string]any{
+						"term":        currentTerm,
+						"candidateId": recv.CandidateID,
 					})
-	
-					args := &proto.RequestVoteReply{ Term: recv.Term, VoteGranted: voteGranted }
-					rp.sendBack<- &SendBack{ msgType: TypeRequestVoteReply, msgSent: args }
-					ns.tp.cancel()
-					return RoleFollower
 				}
 			}
 		case <-ns.ctx.Done():
@@ -1377,6 +1447,14 @@ func (ns *NodeState) handleInstallSnapshot(recv *proto.InstallSnapShotArgs) (
 			return reply, err
 		}
 
+		ns.mu.Unlock()
+		next, index, err := ns.loadSnapshotState()
+		ns.mu.Lock()
+		if err != nil {
+			ns.discardIncomingSnapshotLocked()
+			return reply, err
+		}
+
 		ns.ssMetaData.lastIncludedIndex = recv.LastIncludedIndex
 		ns.ssMetaData.lastIncludedTerm = recv.LastIncludedTerm
 		ns.entries = slices.DeleteFunc(ns.entries, func(e *appendEntry) bool {
@@ -1385,10 +1463,18 @@ func (ns *NodeState) handleInstallSnapshot(recv *proto.InstallSnapShotArgs) (
 		if ns.CommitIndex < recv.LastIncludedIndex {
 			ns.CommitIndex = recv.LastIncludedIndex
 		}
-		if err := ns.reloadSnapshotStateLocked(recv.LastIncludedIndex); err != nil {
-			ns.discardIncomingSnapshotLocked()
-			return reply, err
+
+		base := max(recv.LastIncludedIndex, index)
+		applied := base
+		for _, e := range ns.entries {
+			if e.index <= base || e.index > ns.CommitIndex {
+				continue
+			}
+			ns.applyKVPair(next, e.data)
+			applied = e.index
 		}
+		ns.kv = next
+		ns.appliedIndex = applied
 
 		ns.resetIncomingSnapshotLocked()
 		reply.Offset = 0
@@ -1404,23 +1490,20 @@ func (ns *NodeState) resetIncomingSnapshotLocked() {
 	ns.snapshotRecvOffset = 0
 }
 
-// reloadSnapshotStateLocked replaces the in-memory state machine with the
-// contents of the snapshot that was just installed. Entries newer than the
-// snapshot remain in ns.entries and are applied when they commit.
-func (ns *NodeState) reloadSnapshotStateLocked(lastIncludedIndex uint64) error {
+func (ns *NodeState) loadSnapshotState() (map[string]string, uint64, error) {
 	if ns.Log == nil {
-		return nil
+		return make(map[string]string), 0, nil
 	}
 	_, index, ch, err := ns.Log.StreamSnapshot()
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
-	ns.kv = make(map[string]string)
+
+	next := make(map[string]string)
 	for pair := range ch {
-		ns.applyKVLocked(pair)
+		ns.applyKVPair(next, pair)
 	}
-	ns.appliedIndex = max(lastIncludedIndex, index)
-	return nil
+	return next, index, nil
 }
 
 func (ns *NodeState) discardIncomingSnapshotLocked() {

@@ -453,15 +453,10 @@ export async function restartNode(nodeId: number): Promise<ProcessStatus> {
 export async function startAll(): Promise<void> {
   initialize();
   await ensureBinary();
-  // Start the followers first, then the leader, so the first AppendEntries
-  // call already has live listeners to connect to.
-  const ordered = [...NODES].sort((a, b) => {
-    if (a.role === b.role) {
-      return a.id - b.id;
-    }
-    return a.role === "leader" ? 1 : -1;
-  });
-  for (const node of ordered) {
+  // Every node starts as a follower, so the cluster elects its own leader.
+  // Starting in id order gives N1 (the shortest election timeout) a small head
+  // start, which makes the first election quick and deterministic.
+  for (const node of NODES) {
     await startNode(node.id);
     await sleep(80);
   }

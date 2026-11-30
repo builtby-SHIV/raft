@@ -8,25 +8,26 @@ import type {
 
 const MAX_TIMELINE = 180;
 
-export function categorizeType(type: string): TimelineCategory {
+export function categorizeType(type: string | undefined): TimelineCategory {
+  const name = type ?? "";
   if (
-    type.includes("vote") ||
-    type.includes("election") ||
-    type.includes("term") ||
-    type.includes("role")
+    name.includes("vote") ||
+    name.includes("election") ||
+    name.includes("term") ||
+    name.includes("role")
   ) {
     return "election";
   }
   if (
-    type.includes("append") ||
-    type.includes("commit") ||
-    type.includes("log") ||
-    type.includes("snapshot") ||
-    type.includes("apply")
+    name.includes("append") ||
+    name.includes("commit") ||
+    name.includes("log") ||
+    name.includes("snapshot") ||
+    name.includes("apply")
   ) {
     return "replication";
   }
-  if (type.includes("client") || type.includes("command")) {
+  if (name.includes("client") || name.includes("command")) {
     return "client";
   }
   return "lifecycle";
