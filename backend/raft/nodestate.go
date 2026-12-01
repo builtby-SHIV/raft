@@ -73,8 +73,8 @@ type NodeState struct {
 	statePath          string
 	tp                 *TCPTransport
 	ls                 *LeaderState
-	replyCh            chan *RPCEvent // incoming requests from the forwarders
-	voteCh             chan *RPCEvent
+	replyCh            chan *RPCEvent  // incoming RPCs from peers
+	voteCh             chan *RPCEvent  // replies to this round's RequestVote RPCs
 	ClientCh           chan *ClientCmd // client commands
 	applyCh            chan []*proto.RaftLog
 	stopCh             chan struct{}
@@ -313,15 +313,17 @@ func (ns *NodeState) Start() {
 		default:
 		}
 
-		switch ns.Role {
+		// Read and publish the role under ns.mu: SnapshotState serves /state
+		// from another goroutine, so an unlocked transition would be a race.
+		switch ns.currentRole() {
 		case RoleLeader:
-			ns.Role = ns.runLeader()
+			ns.setRole(ns.runLeader())
 		case RoleFollower:
-			ns.Role = ns.runFollower()
+			ns.setRole(ns.runFollower())
 		case RoleCandidate:
-			ns.Role = ns.runCandidate()
+			ns.setRole(ns.runCandidate())
 		default:
-			ns.Role = ns.runFollower()
+			ns.setRole(ns.runFollower())
 		}
 	}
 }
@@ -478,7 +480,7 @@ func (ns *NodeState) advanceCommitIndex() {
 	if commit <= ns.CommitIndex {
 		return
 	}
-	if term, ok := ns.termAt(commit); !ok || term != ns.RaftState.Term {
+	if term, ok := ns.termAt(commit); !ok || term != ns.currentTerm() {
 		return
 	}
 
@@ -563,8 +565,8 @@ func (ns *NodeState) AddPeer(addr string) {
 }
 
 func (ns *NodeState) Save() error {
-	ns.mu.RLock()
-	defer ns.mu.RUnlock()
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
 
 	if ns.statePath == "" {
 		return nil
@@ -618,6 +620,28 @@ func (ns *NodeState) UpdateRole(role string) error {
 	return nil
 }
 
+// currentRole returns the role under the state lock, so the role loop and
+// SnapshotState (which serves /state from another goroutine) always agree.
+func (ns *NodeState) currentRole() string {
+	ns.mu.RLock()
+	defer ns.mu.RUnlock()
+	return ns.Role
+}
+
+func (ns *NodeState) setRole(role string) {
+	ns.mu.Lock()
+	ns.Role = role
+	ns.mu.Unlock()
+}
+
+// raftStateSnapshot returns the durable term and vote under the lock, so a
+// caller can persist them without reading unsynchronized fields.
+func (ns *NodeState) raftStateSnapshot() (uint64, string) {
+	ns.mu.RLock()
+	defer ns.mu.RUnlock()
+	return ns.RaftState.Term, ns.RaftState.VotedFor
+}
+
 func (ns *NodeState) run() {
 	ns.Start()
 }
@@ -643,7 +667,6 @@ func (ns *NodeState) resetElectionTimer(d time.Duration) {
 	ns.electionDeadline = time.Now().Add(d)
 	ns.mu.Unlock()
 }
-
 
 func (ns *NodeState) acceptLeader(term, leaderID uint64) bool {
 	ns.mu.Lock()
@@ -740,7 +763,7 @@ func (ns *NodeState) stepDown(term uint64, reason string) {
 }
 
 func (ns *NodeState) runCandidate() string {
-	ns.voteCh = ns.replyCh
+	ns.voteCh = make(chan *RPCEvent, len(ns.tp.Peers)+1)
 
 	ns.mu.Lock()
 	ns.RaftState.Term += 1
@@ -793,29 +816,33 @@ func (ns *NodeState) runCandidate() string {
 	for {
 		select {
 		case rp := <-ns.voteCh:
+			// Only this round's RequestVote replies are read here.
+			if rp == nil || rp.msgType != TypeRequestVoteReply {
+				continue
+			}
+			recv, ok := rp.msgRecv.(*proto.RequestVoteReply)
+			if !ok || recv == nil {
+				continue
+			}
+			if recv.Term > term {
+				ns.stepDown(recv.Term, "a peer answered with a higher term")
+				return RoleFollower
+			}
+			if recv.Term != term || !recv.VoteGranted || granted[rp.peer] {
+				continue
+			}
+			granted[rp.peer] = true
+			votes += 1
+			if votes >= quorum {
+				ns.becomeLeader(term)
+				return RoleLeader
+			}
+
+		case rp := <-ns.replyCh:
 			if rp == nil {
 				continue
 			}
 			switch rp.msgType {
-			case TypeRequestVoteReply:
-				recv, ok := rp.msgRecv.(*proto.RequestVoteReply)
-				if !ok || recv == nil {
-					continue
-				}
-				if recv.Term > term {
-					ns.stepDown(recv.Term, "a peer answered with a higher term")
-					return RoleFollower
-				}
-				if recv.Term != term || !recv.VoteGranted || granted[rp.peer] {
-					continue
-				}
-				granted[rp.peer] = true
-				votes += 1
-				if votes >= quorum {
-					ns.becomeLeader(term)
-					return RoleLeader
-				}
-
 			case TypeRequestVote:
 				recv, ok := rp.msgRecv.(*proto.RequestVoteArgs)
 				if !ok || recv == nil {
@@ -852,7 +879,8 @@ func (ns *NodeState) runCandidate() string {
 				}
 
 				if ns.acceptLeader(recv.Term, recv.LeaderID) {
-					ns.persistRaftState(RoleFollower, ns.currentTerm(), ns.RaftState.VotedFor)
+					acceptedTerm, acceptedVote := ns.raftStateSnapshot()
+					ns.persistRaftState(RoleFollower, acceptedTerm, acceptedVote)
 				}
 				reply, err := ns.handleAppendEntries(recv)
 				if err != nil {
@@ -860,6 +888,33 @@ func (ns *NodeState) runCandidate() string {
 					return RoleFollower
 				}
 				rp.sendBack <- &SendBack{msgType: TypeAppendEntriesReply, msgSent: reply}
+				return RoleFollower
+
+			case TypeInstallSnapShot:
+				recv, ok := rp.msgRecv.(*proto.InstallSnapShotArgs)
+				if !ok || recv == nil {
+					continue
+				}
+				if recv.Term < term {
+					rp.sendBack <- &SendBack{
+						msgType: TypeInstallSnapShotReply,
+						msgSent: &proto.InstallSnapShotReply{Term: term},
+					}
+					continue
+				}
+
+				if ns.acceptLeader(recv.Term, recv.LeaderId) {
+					acceptedTerm, acceptedVote := ns.raftStateSnapshot()
+					ns.persistRaftState(RoleFollower, acceptedTerm, acceptedVote)
+				}
+				reply, err := ns.handleInstallSnapshot(recv)
+				if err != nil {
+					fmt.Printf("Error in handling install snapshot %v\n", err)
+				}
+				if reply == nil {
+					reply = &proto.InstallSnapShotReply{Term: ns.currentTerm()}
+				}
+				rp.sendBack <- &SendBack{msgType: TypeInstallSnapShotReply, msgSent: reply}
 				return RoleFollower
 			}
 
@@ -887,8 +942,6 @@ func (ns *NodeState) runLeader() string {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	// Announce leadership immediately: the followers that voted for us are
-	// still counting down their election timers.
 	ns.formatAndSend(nil)
 
 	for {
@@ -899,9 +952,9 @@ func (ns *NodeState) runLeader() string {
 			if rp == nil {
 				continue
 			}
-			ns.ls.inflight[rp.peer] = false
 			switch rp.msgType {
 			case TypeAppendEntriesReply:
+				ns.ls.inflight[rp.peer] = false
 				recv, ok := rp.msgRecv.(*proto.AppendEntriesReply)
 				if !ok {
 					break
@@ -910,7 +963,7 @@ func (ns *NodeState) runLeader() string {
 				if !ok {
 					break
 				}
-				if recv.Term == ns.RaftState.Term {
+				if recv.Term == ns.currentTerm() {
 					if recv.Success {
 						matched := sent.PrevLogIndex + uint64(len(sent.Entries))
 						if matched > ns.ls.matchIndex[rp.peer] {
@@ -934,22 +987,21 @@ func (ns *NodeState) runLeader() string {
 							ns.ls.nextIndex[rp.peer] = 1
 						}
 					}
-				} else if recv.Term > ns.RaftState.Term {
+				} else if recv.Term > ns.currentTerm() {
 					ns.stepDown(recv.Term, "a follower reported a higher term")
 					ns.failPending(ErrNotLeader)
 					return RoleFollower
 				}
 			case TypeInstallSnapShotReply:
+				ns.ls.inflight[rp.peer] = false
 				recv, ok := rp.msgRecv.(*proto.InstallSnapShotReply)
 				if !ok || recv == nil {
-					// The RPC failed before a reply was decoded. Resume the
-					// transfer from the last acknowledged offset.
 					if state := ns.ls.snapshots[rp.peer]; state != nil {
 						ns.sendSnapshotChunk(rp.peer)
 					}
 					break
 				}
-				if recv.Term > ns.RaftState.Term {
+				if recv.Term > ns.currentTerm() {
 					delete(ns.ls.snapshots, rp.peer)
 					ns.stepDown(recv.Term, "a snapshot reply reported a higher term")
 					ns.failPending(ErrNotLeader)
@@ -992,7 +1044,7 @@ func (ns *NodeState) runLeader() string {
 				valBytes = []byte(cmd.Value)
 			}
 			entry := &proto.KVPair{
-				Term:    ns.RaftState.Term,
+				Term:    ns.currentTerm(),
 				Key:     cmd.Key,
 				Value:   valPtr,
 				Command: cmd.Command,
@@ -1010,11 +1062,13 @@ func (ns *NodeState) runLeader() string {
 
 			ns.ls.nextIndex[ns.tp.TCPAddr] = entry.Index + 1
 			ns.ls.matchIndex[ns.tp.TCPAddr] = entry.Index
+			ns.mu.Lock()
 			ns.entries = append(ns.entries, &appendEntry{
 				data:  entry,
 				term:  entry.Term,
 				index: entry.Index,
 			})
+			ns.mu.Unlock()
 
 			if ns.ls.pending == nil {
 				ns.ls.pending = make(map[uint64]chan error)
@@ -1076,7 +1130,8 @@ func (ns *NodeState) runFollower() string {
 				}
 
 				if ns.acceptLeader(recv.Term, recv.LeaderID) {
-					ns.persistRaftState(RoleFollower, ns.currentTerm(), ns.RaftState.VotedFor)
+					acceptedTerm, acceptedVote := ns.raftStateSnapshot()
+					ns.persistRaftState(RoleFollower, acceptedTerm, acceptedVote)
 				}
 				ticker.Reset(interval)
 				ns.resetElectionTimer(interval)
@@ -1099,10 +1154,9 @@ func (ns *NodeState) runFollower() string {
 					}
 					continue
 				}
-				if recv.Term >= ns.currentTerm() {
-					if ns.acceptLeader(recv.Term, recv.LeaderId) {
-						ns.persistRaftState(RoleFollower, ns.currentTerm(), ns.RaftState.VotedFor)
-					}
+				if recv.Term >= ns.currentTerm() && ns.acceptLeader(recv.Term, recv.LeaderId) {
+					acceptedTerm, acceptedVote := ns.raftStateSnapshot()
+					ns.persistRaftState(RoleFollower, acceptedTerm, acceptedVote)
 				}
 				ticker.Reset(interval)
 				ns.resetElectionTimer(interval)
@@ -1136,11 +1190,6 @@ func (ns *NodeState) runFollower() string {
 				}
 				rp.sendBack <- &SendBack{msgType: TypeRequestVoteReply, msgSent: reply}
 
-				// Adopting a higher term must NOT restart the election timer:
-				// otherwise a candidate with a shorter log can keep bumping the
-				// term every few seconds and stop the up-to-date majority from
-				// ever timing out. Only granting a vote resets the timer, which
-				// is exactly what the Raft paper allows.
 				if reply.VoteGranted {
 					ticker.Reset(interval)
 					ns.resetElectionTimer(interval)
@@ -1212,7 +1261,7 @@ func (ns *NodeState) nextSnapshotChunk(addr string) (*proto.InstallSnapShotArgs,
 	state.sentDone = chunk.NextOffset >= chunk.TotalSize
 
 	return &proto.InstallSnapShotArgs{
-		Term:              ns.RaftState.Term,
+		Term:              ns.currentTerm(),
 		LeaderId:          ns.ID,
 		LastIncludedIndex: chunk.LastIncludedIndex,
 		LastIncludedTerm:  chunk.LastIncludedTerm,
@@ -1319,7 +1368,7 @@ func (ns *NodeState) sendAppendEntries(addr string) {
 	}
 
 	args := &proto.AppendEntriesArgs{
-		Term:         ns.RaftState.Term,
+		Term:         ns.currentTerm(),
 		LeaderID:     ns.ID,
 		PrevLogIndex: prevLogIndex,
 		PrevLogTerm:  prevLogTerm,
@@ -1346,6 +1395,7 @@ func (ns *NodeState) handleInstallSnapshot(recv *proto.InstallSnapShotArgs) (
 	if recv.Term > ns.RaftState.Term {
 		ns.RaftState.Term = recv.Term
 		ns.RaftState.VotedFor = ""
+		ns.term.Store(recv.Term)
 		reply.Term = recv.Term
 	}
 
@@ -1719,15 +1769,13 @@ func (ns *NodeState) handleLaggingFollower(recv *proto.AppendEntriesReply, rp *R
 		}
 
 		if jumptoIdx == 0 {
-			lastTerm, lastIdx, err := ns.Log.GetLastTermAndIndex()
-			if err != nil {
-				return err
-			}
+			prevIdx := ns.entries[0].index - 1
+			prevTerm, _ := ns.termAt(prevIdx)
 			args := &proto.AppendEntriesArgs{
-				Term:         ns.RaftState.Term,
+				Term:         ns.currentTerm(),
 				LeaderID:     ns.ID,
-				PrevLogIndex: lastIdx,
-				PrevLogTerm:  lastTerm,
+				PrevLogIndex: prevIdx,
+				PrevLogTerm:  prevTerm,
 				LeaderCommit: ns.CommitIndex,
 				Entries:      entries,
 			}
@@ -1735,7 +1783,7 @@ func (ns *NodeState) handleLaggingFollower(recv *proto.AppendEntriesReply, rp *R
 			sendBackNow(rp, TypeAppendEntries, args)
 		} else {
 			args := &proto.AppendEntriesArgs{
-				Term:         ns.RaftState.Term,
+				Term:         ns.currentTerm(),
 				LeaderID:     ns.ID,
 				PrevLogIndex: ns.entries[jumptoIdx-1].index,
 				PrevLogTerm:  ns.entries[jumptoIdx-1].term,
@@ -1767,7 +1815,7 @@ func (ns *NodeState) handleLaggingFollower(recv *proto.AppendEntriesReply, rp *R
 			}
 
 			args := &proto.AppendEntriesArgs{
-				Term:         ns.RaftState.Term,
+				Term:         ns.currentTerm(),
 				LeaderID:     ns.ID,
 				PrevLogIndex: idx,
 				PrevLogTerm:  term,
