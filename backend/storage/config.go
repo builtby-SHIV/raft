@@ -12,20 +12,20 @@ import (
 )
 
 type ProcessConfig struct {
-	Role        string 
-	HTTPPort    int    
-	TCPPort     int    
-	CurrentTerm uint64 
-	VotedFor    string  
+	Role        string
+	HTTPPort    int
+	TCPPort     int
+	CurrentTerm uint64
+	VotedFor    string
 }
 
 func (p *ProcessConfig) UnmarshalJSON(data []byte) error {
 	type Alias struct {
 		Role        any
-		HTTPPort    any 
-		TCPPort     any 
-		CurrentTerm any 
-		VotedFor    any 
+		HTTPPort    any
+		TCPPort     any
+		CurrentTerm any
+		VotedFor    any
 	}
 	var aux Alias
 	if err := json.Unmarshal(data, &aux); err != nil {
@@ -58,7 +58,11 @@ func (p *ProcessConfig) UnmarshalJSON(data []byte) error {
 		case float64:
 			return uint64(v), nil
 		case string:
-			return strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+			s := strings.TrimSpace(v)
+			if s == "" {
+				return 0, nil
+			}
+			return strconv.ParseUint(s, 10, 64)
 		default:
 			return 0, fmt.Errorf("unexpected type for term: %T", val)
 		}
@@ -72,7 +76,13 @@ func (p *ProcessConfig) UnmarshalJSON(data []byte) error {
 		case float64:
 			return int64(v), nil
 		case string:
-			return strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			s := strings.TrimSpace(v)
+			if s == "" {
+				// Empty means "no vote"; keep the same -1 sentinel the
+				// initializer writes so the file round-trips.
+				return -1, nil
+			}
+			return strconv.ParseInt(s, 10, 64)
 		default:
 			return 0, fmt.Errorf("unexpected type for voted_for: %T", val)
 		}
@@ -203,9 +213,32 @@ func OverwriteProcessConfig(baseDir string, cfg *ProcessConfig) error {
 	if err != nil {
 		return err
 	}
-	tmp := configPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+
+	// A unique temp file per writer keeps concurrent persist calls from
+	// clobbering each other before the atomic rename.
+	tmpFile, err := os.CreateTemp(configDir, filepath.Base(configPath)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("creating temp config file: %w", err)
+	}
+	tmp := tmpFile.Name()
+	_ = tmpFile.Chmod(0644)
+
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+	}
+
+	if _, err := tmpFile.Write(data); err != nil {
+		cleanup()
 		return fmt.Errorf("writing config file %s: %w", tmp, err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("syncing config file %s: %w", tmp, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("closing config file %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, configPath); err != nil {
 		_ = os.Remove(tmp)

@@ -14,6 +14,10 @@ import (
 	"raft/proto"
 )
 
+// rpcTimeout bounds one RPC round trip. It is generous enough for a follower
+// to fsync a large AppendEntries batch.
+const rpcTimeout = 5 * time.Second
+
 type Transport interface {
 	RequestVote(
 		ctx context.Context,
@@ -291,6 +295,10 @@ func (t *TCPTransport) AppendEntries(
 		peer.mu.Unlock()
 	}
 
+	// Bound the whole round trip: a peer that accepts the request but
+	// never answers would otherwise block this sender (and keep the leader's
+	// inflight flag set) forever.
+	_ = peer.conn.SetDeadline(time.Now().Add(rpcTimeout))
 	if err := EncodeAndWriteMessage(peer.conn, TypeAppendEntries, args); err != nil {
 		t.resetPeer(peer)
 		return &proto.AppendEntriesReply{}, err
@@ -362,6 +370,10 @@ func (t *TCPTransport) SendInstallSnapshots(
 		peer.mu.Unlock()
 	}
 
+	// Bound the whole round trip: a peer that accepts the request but
+	// never answers would otherwise block this sender (and keep the leader's
+	// inflight flag set) forever.
+	_ = peer.conn.SetDeadline(time.Now().Add(rpcTimeout))
 	if err := EncodeAndWriteMessage(peer.conn, TypeInstallSnapShot, args); err != nil {
 		t.resetPeer(peer)
 		return &proto.InstallSnapShotReply{}, err
@@ -375,6 +387,7 @@ func (t *TCPTransport) SendInstallSnapshots(
 
 	reply, ok := decodedMsg.(*proto.InstallSnapShotReply)
 	if !ok {
+		t.resetPeer(peer)
 		return &proto.InstallSnapShotReply{}, fmt.Errorf("expected *proto.InstallSnapShotReply, got %T", decodedMsg)
 	}
 	return reply, nil
@@ -460,14 +473,25 @@ func (t *TCPTransport) RequestVote(
 		peer.mu.Unlock()
 	}
 
+	// Bound the whole round trip: a peer that accepts the request but
+	// never answers would otherwise block this sender (and keep the leader's
+	// inflight flag set) forever.
+	_ = peer.conn.SetDeadline(time.Now().Add(rpcTimeout))
 	if err := EncodeAndWriteMessage(peer.conn, TypeRequestVote, args); err != nil {
+		t.resetPeer(peer)
 		return &proto.RequestVoteReply{}, err
 	}
 
 	_, decodedMsg, err := DecodeAndReadMessage(peer.conn)
 	if err != nil {
+		t.resetPeer(peer)
 		return &proto.RequestVoteReply{}, err
 	}
 
-	return decodedMsg.(*proto.RequestVoteReply), nil
+	reply, ok := decodedMsg.(*proto.RequestVoteReply)
+	if !ok {
+		t.resetPeer(peer)
+		return &proto.RequestVoteReply{}, fmt.Errorf("expected *proto.RequestVoteReply, got %T", decodedMsg)
+	}
+	return reply, nil
 }

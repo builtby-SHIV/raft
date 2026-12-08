@@ -15,7 +15,9 @@ func newInstanceID() string {
 }
 
 func (ns *NodeState) currentTerm() uint64 {
-	return ns.term.Load()
+	ns.mu.RLock()
+	defer ns.mu.RUnlock()
+	return ns.RaftState.Term
 }
 
 type Event struct {
@@ -119,8 +121,8 @@ func minInt(a, b int) int {
 	return b
 }
 
-// emit records an event using the node's current term. It is safe to call
-// while state locks are held: the event bus owns an independent mutex.
+// emit records an event using the node's current term. Call it without ns.mu
+// held: currentTerm takes the state read lock (the event bus has its own mutex).
 func (ns *NodeState) emit(eventType, peer, message string, detail map[string]any) {
 	if ns.events == nil {
 		return

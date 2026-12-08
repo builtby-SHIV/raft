@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"raft/proto"
@@ -70,7 +69,6 @@ type NodeState struct {
 	ID                 uint64
 	Role               string
 	CommitIndex        uint64
-	statePath          string
 	tp                 *TCPTransport
 	ls                 *LeaderState
 	replyCh            chan *RPCEvent  // incoming RPCs from peers
@@ -95,7 +93,6 @@ type NodeState struct {
 
 	instanceID       string
 	events           *eventBus
-	term             atomic.Uint64
 	leaderID         uint64
 	lastHeartbeat    time.Time
 	electionDeadline time.Time
@@ -108,7 +105,6 @@ const (
 	RoleFollower       string = "follower"
 	RoleCandidate      string = "candidate"
 	RoleUnknown        string = "unknown"
-	nodeStateFile             = "raft_state.bin"
 	WALDirectorySuffix        = "_wal"
 	MAX_Entries        uint64 = 50
 	snapshotChunkSize         = 64 * 1024
@@ -169,7 +165,6 @@ func NewNodeState(
 		startedAt:     time.Now(),
 		lastHeartbeat: time.Now(),
 	}
-	ns.term.Store(raftState.Term)
 
 	_ = ns.HydrateEntries()
 	ns.rebuildKV()
@@ -313,8 +308,6 @@ func (ns *NodeState) Start() {
 		default:
 		}
 
-		// Read and publish the role under ns.mu: SnapshotState serves /state
-		// from another goroutine, so an unlocked transition would be a race.
 		switch ns.currentRole() {
 		case RoleLeader:
 			ns.setRole(ns.runLeader())
@@ -442,26 +435,9 @@ func (ns *NodeState) lastIndex() uint64 {
 }
 
 func (ns *NodeState) termAt(index uint64) (uint64, bool) {
-	if index == 0 {
-		return 0, true
-	}
 	ns.mu.RLock()
 	defer ns.mu.RUnlock()
-	if ns.ssMetaData != nil {
-		if index == ns.ssMetaData.lastIncludedIndex {
-			return ns.ssMetaData.lastIncludedTerm, true
-		}
-		if index < ns.ssMetaData.lastIncludedIndex {
-			return 0, false
-		}
-	}
-	for _, e := range ns.entries {
-		if e.index == index {
-			return e.term, true
-		}
-	}
-
-	return 0, false
+	return ns.termAtLocked(index)
 }
 
 func (ns *NodeState) advanceCommitIndex() {
@@ -564,64 +540,33 @@ func (ns *NodeState) AddPeer(addr string) {
 	}
 }
 
-func (ns *NodeState) Save() error {
-	ns.mu.Lock()
-	defer ns.mu.Unlock()
-
-	if ns.statePath == "" {
-		return nil
-	}
-
-	if ns.RaftState == nil {
-		ns.RaftState = &proto.RaftState{
-			Term:     0,
-			VotedFor: "",
-		}
-	}
-
-	payload := &proto.RaftState{
-		Term:     ns.RaftState.Term,
-		VotedFor: ns.RaftState.VotedFor,
-	}
-
-	data := proto.MustMarshal(payload)
-
-	dir := filepath.Dir(ns.statePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("creating directory %s: %w", dir, err)
-	}
-
-	tmp := ns.statePath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return fmt.Errorf("writing node state: %w", err)
-	}
-	if err := os.Rename(tmp, ns.statePath); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("committing node state: %w", err)
-	}
-	return nil
-}
-
 func (ns *NodeState) Modify(role string, newRaftState *proto.RaftState) {
 	ns.mu.Lock()
 	if role != "" {
 		ns.Role = role
 	}
-	ns.RaftState = newRaftState
+	if newRaftState != nil {
+		ns.RaftState = newRaftState
+	}
+	currentRole := ns.Role
+	term := ns.RaftState.Term
+	votedFor := ns.RaftState.VotedFor
 	ns.mu.Unlock()
 
-	_ = ns.Save()
+	ns.persistRaftState(currentRole, term, votedFor)
 }
 
 func (ns *NodeState) UpdateRole(role string) error {
 	ns.mu.Lock()
-	defer ns.mu.Unlock()
 	ns.Role = role
+	term := ns.RaftState.Term
+	votedFor := ns.RaftState.VotedFor
+	ns.mu.Unlock()
+
+	ns.persistRaftState(role, term, votedFor)
 	return nil
 }
 
-// currentRole returns the role under the state lock, so the role loop and
-// SnapshotState (which serves /state from another goroutine) always agree.
 func (ns *NodeState) currentRole() string {
 	ns.mu.RLock()
 	defer ns.mu.RUnlock()
@@ -629,13 +574,21 @@ func (ns *NodeState) currentRole() string {
 }
 
 func (ns *NodeState) setRole(role string) {
+	if role == "" {
+		return
+	}
 	ns.mu.Lock()
+	changed := ns.Role != role
 	ns.Role = role
+	term := ns.RaftState.Term
+	votedFor := ns.RaftState.VotedFor
 	ns.mu.Unlock()
+
+	if changed {
+		ns.persistRaftState(role, term, votedFor)
+	}
 }
 
-// raftStateSnapshot returns the durable term and vote under the lock, so a
-// caller can persist them without reading unsynchronized fields.
 func (ns *NodeState) raftStateSnapshot() (uint64, string) {
 	ns.mu.RLock()
 	defer ns.mu.RUnlock()
@@ -647,16 +600,13 @@ func (ns *NodeState) run() {
 }
 
 func (ns *NodeState) persistRaftState(role string, term uint64, votedFor string) {
-	_ = ns.Save()
-
-	cfg, err := storage.GetProcessConfig(ns.cfgDir)
-	if err != nil || cfg == nil {
-		cfg = &storage.ProcessConfig{}
-	}
-	cfg.Role = role
-	cfg.CurrentTerm = term
-	cfg.VotedFor = votedFor
-	if err := storage.OverwriteProcessConfig(ns.cfgDir, cfg); err != nil {
+	_, err := storage.AccessAndOverwriteProcessConfig(ns.cfgDir, func(cfg *storage.ProcessConfig) error {
+		cfg.Role = role
+		cfg.CurrentTerm = term
+		cfg.VotedFor = votedFor
+		return nil
+	})
+	if err != nil {
 		fmt.Printf("Error persisting process config: %v\n", err)
 	}
 }
@@ -674,7 +624,6 @@ func (ns *NodeState) acceptLeader(term, leaderID uint64) bool {
 	if term > ns.RaftState.Term {
 		ns.RaftState.Term = term
 		ns.RaftState.VotedFor = ""
-		ns.term.Store(term)
 	}
 	ns.Role = RoleFollower
 	ns.leaderID = leaderID
@@ -691,7 +640,6 @@ func (ns *NodeState) handleRequestVoteLocked(recv *proto.RequestVoteArgs) (*prot
 	if recv.Term > ns.RaftState.Term {
 		ns.RaftState.Term = recv.Term
 		ns.RaftState.VotedFor = ""
-		ns.term.Store(recv.Term)
 		// There is no known leader in a term we have not heard from.
 		ns.leaderID = 0
 		steppedDown = true
@@ -731,7 +679,6 @@ func (ns *NodeState) becomeLeader(term uint64) {
 	ns.RaftState.Term = term
 	ns.RaftState.VotedFor = strconv.FormatUint(ns.ID, 10)
 	ns.leaderID = ns.ID
-	ns.term.Store(term)
 	votedFor := ns.RaftState.VotedFor
 	ns.mu.Unlock()
 
@@ -747,7 +694,6 @@ func (ns *NodeState) stepDown(term uint64, reason string) {
 	if term > ns.RaftState.Term {
 		ns.RaftState.Term = term
 		ns.RaftState.VotedFor = ""
-		ns.term.Store(term)
 	}
 	ns.Role = RoleFollower
 	ns.leaderID = 0
@@ -771,7 +717,6 @@ func (ns *NodeState) runCandidate() string {
 	term := ns.RaftState.Term
 	ns.Role = RoleCandidate
 	ns.leaderID = 0
-	ns.term.Store(term)
 	votedFor := ns.RaftState.VotedFor
 	ns.mu.Unlock()
 
@@ -935,7 +880,6 @@ func (ns *NodeState) runLeader() string {
 	ns.mu.Lock()
 	ns.Role = RoleLeader
 	ns.leaderID = ns.ID
-	ns.term.Store(ns.RaftState.Term)
 	ns.mu.Unlock()
 
 	interval := leaderHeartbeatInterval
@@ -980,12 +924,12 @@ func (ns *NodeState) runLeader() string {
 						// so the next heartbeat retries this peer instead of
 						// tearing down replication to every peer.
 					} else {
-						// conflictIndex is the last index in follower's log + 1
-						ns.ls.nextIndex[rp.peer] = recv.ConflictIndex
-						if err := ns.handleLaggingFollower(recv, rp); err != nil {
-							fmt.Printf("Resetting nextIndex for %s: %v\n", rp.peer, err)
-							ns.ls.nextIndex[rp.peer] = 1
-						}
+						// The follower's log does not match at PrevLogIndex:
+						// back nextIndex up and retry. sendAppendEntries falls
+						// back to InstallSnapshot if the leader has compacted
+						// the entries the follower needs.
+						ns.ls.nextIndex[rp.peer] = ns.nextIndexAfterConflict(recv, sent.PrevLogIndex)
+						ns.sendAppendEntries(rp.peer)
 					}
 				} else if recv.Term > ns.currentTerm() {
 					ns.stepDown(recv.Term, "a follower reported a higher term")
@@ -1030,6 +974,52 @@ func (ns *NodeState) runLeader() string {
 					ns.failPending(ErrNotLeader)
 					return RoleFollower
 				}
+
+			case TypeAppendEntries:
+				// Another node claims leadership. Only a higher term is
+				// legitimate (one leader per term); otherwise reject it with
+				// our term so the stale leader steps down. Always answer, or
+				// the sender's connection blocks forever.
+				recv, ok := rp.msgRecv.(*proto.AppendEntriesArgs)
+				if !ok || recv == nil || recv.Term <= ns.currentTerm() {
+					ns.replyTo(rp, TypeAppendEntriesReply, &proto.AppendEntriesReply{Term: ns.currentTerm()})
+					break
+				}
+				ns.stepDown(recv.Term, "a leader with a higher term contacted us")
+				ns.failPending(ErrNotLeader)
+				if ns.acceptLeader(recv.Term, recv.LeaderID) {
+					acceptedTerm, acceptedVote := ns.raftStateSnapshot()
+					ns.persistRaftState(RoleFollower, acceptedTerm, acceptedVote)
+				}
+				reply, err := ns.handleAppendEntries(recv)
+				if err != nil {
+					fmt.Printf("Error in handling appendentriesargs %v\n", err)
+					reply = &proto.AppendEntriesReply{Term: ns.currentTerm()}
+				}
+				ns.replyTo(rp, TypeAppendEntriesReply, reply)
+				return RoleFollower
+
+			case TypeInstallSnapShot:
+				recv, ok := rp.msgRecv.(*proto.InstallSnapShotArgs)
+				if !ok || recv == nil || recv.Term <= ns.currentTerm() {
+					ns.replyTo(rp, TypeInstallSnapShotReply, &proto.InstallSnapShotReply{Term: ns.currentTerm()})
+					break
+				}
+				ns.stepDown(recv.Term, "a leader with a higher term sent a snapshot")
+				ns.failPending(ErrNotLeader)
+				if ns.acceptLeader(recv.Term, recv.LeaderId) {
+					acceptedTerm, acceptedVote := ns.raftStateSnapshot()
+					ns.persistRaftState(RoleFollower, acceptedTerm, acceptedVote)
+				}
+				reply, err := ns.handleInstallSnapshot(recv)
+				if err != nil {
+					fmt.Printf("Error in handling install snapshot %v\n", err)
+				}
+				if reply == nil {
+					reply = &proto.InstallSnapShotReply{Term: ns.currentTerm()}
+				}
+				ns.replyTo(rp, TypeInstallSnapShotReply, reply)
+				return RoleFollower
 			}
 		case cmd := <-ns.ClientCh:
 			reply := cmd.Reply
@@ -1395,7 +1385,6 @@ func (ns *NodeState) handleInstallSnapshot(recv *proto.InstallSnapShotArgs) (
 	if recv.Term > ns.RaftState.Term {
 		ns.RaftState.Term = recv.Term
 		ns.RaftState.VotedFor = ""
-		ns.term.Store(recv.Term)
 		reply.Term = recv.Term
 	}
 
@@ -1563,6 +1552,9 @@ func (ns *NodeState) discardIncomingSnapshotLocked() {
 	ns.resetIncomingSnapshotLocked()
 }
 
+// handleAppendEntries applies the AppendEntries receiver rules from Figure 2
+// of the Raft paper. The caller has already rejected stale terms and adopted
+// the leader's term.
 func (ns *NodeState) handleAppendEntries(recv *proto.AppendEntriesArgs) (
 	*proto.AppendEntriesReply,
 	error,
@@ -1571,267 +1563,163 @@ func (ns *NodeState) handleAppendEntries(recv *proto.AppendEntriesArgs) (
 	defer ns.mu.Unlock()
 
 	ns.refreshSnapshotMetaData()
+	var snapIdx uint64
+	if ns.ssMetaData != nil {
+		snapIdx = ns.ssMetaData.lastIncludedIndex
+	}
 
-	var reply *proto.AppendEntriesReply
-	idx := ns.lastIndexLocked()
-
-	if idx == recv.PrevLogIndex {
-		for _, entry := range recv.Entries {
-			var val []byte
-			if entry.Value != nil {
-				val = []byte(*entry.Value)
-			}
-			if err := ns.Log.WriteEntry(entry.Index, entry.Command, entry.Key, val, entry.Term); err != nil {
-				return nil, err
-			}
-			ns.entries = append(ns.entries, &appendEntry{
-				data:  entry,
-				index: entry.Index,
-				term:  entry.Term,
-			})
-		}
-
-		reply = &proto.AppendEntriesReply{
+	reject := func(conflictIndex, conflictTerm uint64) *proto.AppendEntriesReply {
+		return &proto.AppendEntriesReply{
 			Term:          ns.RaftState.Term,
-			ConflictIndex: 0,
-			ConflictTerm:  0,
-			Success:       true,
-		}
-	} else if idx < recv.PrevLogIndex {
-		reply = &proto.AppendEntriesReply{
-			Term:          ns.RaftState.Term,
-			ConflictIndex: idx + 1,
-			ConflictTerm:  0,
+			ConflictIndex: conflictIndex,
+			ConflictTerm:  conflictTerm,
 			Success:       false,
 		}
-	} else {
-		reply = &proto.AppendEntriesReply{
-			Term:    ns.RaftState.Term,
-			Success: true,
-		}
+	}
 
-		appendEntries := func(entries []*proto.KVPair) error {
-			for _, e := range entries {
-				var val []byte
-				if e.Value != nil {
-					val = []byte(*e.Value)
-				}
-				if err := ns.Log.WriteEntry(e.Index, e.Command, e.Key, val, e.Term); err != nil {
-					return err
-				}
-				ns.entries = append(ns.entries, &appendEntry{
-					data:  e,
-					index: e.Index,
-					term:  e.Term,
-				})
-			}
-			return nil
+	// Rule 2: reply false if the log has no entry at prevLogIndex whose term
+	// matches prevLogTerm. Entries covered by the snapshot are committed, so
+	// they match the leader by the Log Matching property.
+	lastIdx := ns.lastIndexLocked()
+	if recv.PrevLogIndex > lastIdx {
+		return reject(lastIdx+1, 0), nil
+	}
+	if recv.PrevLogIndex >= snapIdx {
+		prevTerm, ok := ns.termAtLocked(recv.PrevLogIndex)
+		if !ok {
+			return reject(lastIdx+1, 0), nil
 		}
-
-		if ns.ssMetaData.lastIncludedIndex < recv.PrevLogIndex {
-			for i, entry := range recv.Entries {
-				if entry.Index > ns.ssMetaData.lastIncludedIndex {
-					_, lastIdx, err := ns.Log.GetLastTermAndIndex()
-					if err != nil {
-						return nil, err
-					}
-					if lastIdx < entry.Index {
-						// our log ends before this entry, so append it and everything after it
-						if err := appendEntries(recv.Entries[i:]); err != nil {
-							return nil, err
-						}
-						break
-					} else {
-						walEntries, _, _, err := ns.Log.GetEntriesFrom(entry.Index)
-						if err != nil {
-							return nil, err
-						}
-						p := 0
-						for j := i; j < len(recv.Entries); j++ {
-							incoming := recv.Entries[j]
-							for p < len(walEntries) && walEntries[p].Index < incoming.Index {
-								p++
-							}
-							if p >= len(walEntries) || walEntries[p].Index != incoming.Index {
-								// the WAL ends before this entry, so append it and the rest
-								if err := appendEntries(recv.Entries[j:]); err != nil {
-									return nil, err
-								}
-								break
-							}
-							if walEntries[p].Term == incoming.Term {
-								p++
-								continue
-							}
-							// terms differ truncate log from this entry onwards
-							truncateAt := walEntries[p].Index
-							if _, err := ns.Log.Repair(truncateAt); err != nil {
-								return nil, err
-							}
-							ns.entries = slices.DeleteFunc(ns.entries, func(le *appendEntry) bool {
-								return le.index >= truncateAt
-							})
-							if err := appendEntries(recv.Entries[j:]); err != nil {
-								return nil, err
-							}
-							break
-						}
-						break
-					}
-				} else {
-					continue
-				}
-			}
-		} else if ns.ssMetaData.lastIncludedIndex == recv.PrevLogIndex {
-			// the snapshot ends at PrevLogIndex merge against the WAL from the start
-			walEntries, err := ns.Log.ReadAll()
-			if err != nil {
-				return nil, err
-			}
-			p := 0
-			for j := 0; j < len(recv.Entries); j++ {
-				incoming := recv.Entries[j]
-				for p < len(walEntries) && walEntries[p].Index < incoming.Index {
-					p++
-				}
-				if p >= len(walEntries) || walEntries[p].Index != incoming.Index {
-					// the WAL ends before this entry append it and the rest
-					if err := appendEntries(recv.Entries[j:]); err != nil {
-						return nil, err
-					}
+		if prevTerm != recv.PrevLogTerm {
+			// Point the leader at the first entry of the conflicting term so
+			// it can skip the whole term in one round trip.
+			first := recv.PrevLogIndex
+			for _, e := range ns.entries {
+				if e.term == prevTerm && e.index > snapIdx {
+					first = e.index
 					break
 				}
-				if walEntries[p].Term == incoming.Term {
-					p++
-					continue
-				}
-				// terms differ truncate log from this entry onwards
-				truncateAt := walEntries[p].Index
-				if _, err := ns.Log.Repair(truncateAt); err != nil {
-					return nil, err
-				}
-				ns.entries = slices.DeleteFunc(ns.entries, func(le *appendEntry) bool {
-					return le.index >= truncateAt
-				})
-				if err := appendEntries(recv.Entries[j:]); err != nil {
-					return nil, err
-				}
+			}
+			return reject(first, prevTerm), nil
+		}
+	}
+
+	// Rules 3 and 4: delete conflicting entries and everything after them,
+	// then append any new entries not already in the log.
+	for i, entry := range recv.Entries {
+		if entry.Index <= snapIdx {
+			continue
+		}
+		term, ok := ns.termAtLocked(entry.Index)
+		if ok && term == entry.Term {
+			continue
+		}
+		if ok {
+			if entry.Index <= ns.CommitIndex {
+				return nil, fmt.Errorf("refusing to truncate committed entry %d (term %d, leader term %d)",
+					entry.Index, term, entry.Term)
+			}
+			if _, err := ns.Log.Repair(entry.Index); err != nil {
+				return nil, err
+			}
+			ns.entries = slices.DeleteFunc(ns.entries, func(le *appendEntry) bool {
+				return le.index >= entry.Index
+			})
+		}
+		if err := ns.appendEntriesLocked(recv.Entries[i:]); err != nil {
+			return nil, err
+		}
+		break
+	}
+
+	// Rule 5: commit up to min(leaderCommit, index of last new entry). Using
+	// our own last index here could commit entries that were never checked
+	// against the leader.
+	lastNew := recv.PrevLogIndex + uint64(len(recv.Entries))
+	if newCommit := min(recv.LeaderCommit, lastNew); newCommit > ns.CommitIndex {
+		ns.CommitIndex = newCommit
+		ns.applyCommittedLocked()
+	}
+
+	return &proto.AppendEntriesReply{Term: ns.RaftState.Term, Success: true}, nil
+}
+
+func (ns *NodeState) appendEntriesLocked(entries []*proto.KVPair) error {
+	for _, e := range entries {
+		var val []byte
+		if e.Value != nil {
+			val = []byte(*e.Value)
+		}
+		if err := ns.Log.WriteEntry(e.Index, e.Command, e.Key, val, e.Term); err != nil {
+			return err
+		}
+		ns.entries = append(ns.entries, &appendEntry{
+			data:  e,
+			index: e.Index,
+			term:  e.Term,
+		})
+	}
+	return nil
+}
+
+// termAtLocked is termAt for callers that already hold ns.mu.
+func (ns *NodeState) termAtLocked(index uint64) (uint64, bool) {
+	if index == 0 {
+		return 0, true
+	}
+	if ns.ssMetaData != nil {
+		if index == ns.ssMetaData.lastIncludedIndex {
+			return ns.ssMetaData.lastIncludedTerm, true
+		}
+		if index < ns.ssMetaData.lastIncludedIndex {
+			return 0, false
+		}
+	}
+	for i := len(ns.entries) - 1; i >= 0; i-- {
+		if ns.entries[i].index == index {
+			return ns.entries[i].term, true
+		}
+		if ns.entries[i].index < index {
+			break
+		}
+	}
+	return 0, false
+}
+
+// nextIndexAfterConflict picks the follower's next index after a rejected
+// AppendEntries, using the conflict hint described in section 5.3 of the paper.
+func (ns *NodeState) nextIndexAfterConflict(recv *proto.AppendEntriesReply, prevLogIndex uint64) uint64 {
+	next := recv.ConflictIndex
+	if recv.ConflictTerm != 0 {
+		ns.mu.RLock()
+		for i := len(ns.entries) - 1; i >= 0; i-- {
+			if ns.entries[i].term == recv.ConflictTerm {
+				next = ns.entries[i].index + 1
+				break
+			}
+			if ns.entries[i].term < recv.ConflictTerm {
 				break
 			}
 		}
+		ns.mu.RUnlock()
 	}
-
-	_, idx, err := ns.Log.GetLastTermAndIndex()
-	if err != nil {
-		return nil, err
+	// Always move backwards, and never below 1.
+	if next > prevLogIndex {
+		next = prevLogIndex
 	}
-	ns.CommitIndex = max(ns.CommitIndex, min(idx, recv.LeaderCommit))
-	ns.applyCommittedLocked()
-	return reply, nil
+	if next == 0 {
+		next = 1
+	}
+	return next
 }
 
-func sendBackNow(rp *RPCEvent, msgType byte, args googleproto.Message) {
+// replyTo answers an incoming RPC. The connection handler is waiting on
+// sendBack, so this blocks until it takes the reply or the node shuts down.
+func (ns *NodeState) replyTo(rp *RPCEvent, msgType byte, msg googleproto.Message) {
 	if rp == nil || rp.sendBack == nil {
 		return
 	}
 	select {
-	case rp.sendBack <- &SendBack{msgType: msgType, msgSent: args}:
-	default:
+	case rp.sendBack <- &SendBack{msgType: msgType, msgSent: msg}:
+	case <-ns.ctx.Done():
 	}
-}
-
-func (ns *NodeState) handleLaggingFollower(recv *proto.AppendEntriesReply, rp *RPCEvent) error {
-	if len(ns.entries) == 0 {
-		if ns.ssMetaData != nil &&
-			ns.ssMetaData.lastIncludedIndex > 0 &&
-			recv.ConflictIndex <= ns.ssMetaData.lastIncludedIndex {
-			args, err := ns.beginSnapshotToPeer(rp.peer)
-			if err != nil {
-				return err
-			}
-			ns.ls.inflight[rp.peer] = true
-			sendBackNow(rp, TypeInstallSnapShot, args)
-		}
-		return nil
-	}
-	if ns.entries[0].index <= recv.ConflictIndex {
-		jumptoIdx := recv.ConflictIndex - ns.entries[0].index
-		var entries []*proto.KVPair
-		for _, entry := range ns.entries[jumptoIdx:] {
-			new_entry := &proto.KVPair{
-				Term:    entry.term,
-				Index:   entry.index,
-				Key:     entry.data.Key,
-				Value:   entry.data.Value,
-				Command: entry.data.Command,
-			}
-			entries = append(entries, new_entry)
-		}
-
-		if jumptoIdx == 0 {
-			prevIdx := ns.entries[0].index - 1
-			prevTerm, _ := ns.termAt(prevIdx)
-			args := &proto.AppendEntriesArgs{
-				Term:         ns.currentTerm(),
-				LeaderID:     ns.ID,
-				PrevLogIndex: prevIdx,
-				PrevLogTerm:  prevTerm,
-				LeaderCommit: ns.CommitIndex,
-				Entries:      entries,
-			}
-
-			sendBackNow(rp, TypeAppendEntries, args)
-		} else {
-			args := &proto.AppendEntriesArgs{
-				Term:         ns.currentTerm(),
-				LeaderID:     ns.ID,
-				PrevLogIndex: ns.entries[jumptoIdx-1].index,
-				PrevLogTerm:  ns.entries[jumptoIdx-1].term,
-				LeaderCommit: ns.CommitIndex,
-				Entries:      entries,
-			}
-			sendBackNow(rp, TypeAppendEntries, args)
-		}
-	} else {
-		_, firstIdx, err := ns.Log.GetFirstTermAndIndex()
-		if err != nil {
-			return err
-		}
-		if firstIdx > 0 && recv.ConflictIndex >= firstIdx {
-			entries, idx, term, err := ns.Log.GetEntriesFrom(recv.ConflictIndex)
-			if err != nil {
-				return err
-			}
-
-			for _, entry := range ns.entries {
-				new_entry := &proto.KVPair{
-					Term:    entry.term,
-					Index:   entry.index,
-					Key:     entry.data.Key,
-					Value:   entry.data.Value,
-					Command: entry.data.Command,
-				}
-				entries = append(entries, new_entry)
-			}
-
-			args := &proto.AppendEntriesArgs{
-				Term:         ns.currentTerm(),
-				LeaderID:     ns.ID,
-				PrevLogIndex: idx,
-				PrevLogTerm:  term,
-				LeaderCommit: ns.CommitIndex,
-				Entries:      entries,
-			}
-
-			sendBackNow(rp, TypeAppendEntries, args)
-		} else {
-			args, err := ns.beginSnapshotToPeer(rp.peer)
-			if err != nil {
-				return err
-			}
-			ns.ls.inflight[rp.peer] = true
-			sendBackNow(rp, TypeInstallSnapShot, args)
-		}
-	}
-	return nil
 }
