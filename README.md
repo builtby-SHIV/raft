@@ -1,6 +1,6 @@
 # Raft Distributed Key-Value Store & Visualizer
 
-A distributed, fault-tolerant key-value store built in Go implementing core components of the Raft consensus algorithm, paired with an interactive real-time cluster visualizer and process orchestrator built in Next.js and TypeScript.
+A distributed, fault-tolerant key-value store built in Go implementing the Raft consensus algorithm (leader election, log replication, persistence and snapshotting), paired with an interactive real-time cluster visualizer and process orchestrator built in Next.js and TypeScript.
 
 ---
 
@@ -8,13 +8,13 @@ A distributed, fault-tolerant key-value store built in Go implementing core comp
 
 - [Overview](#overview)
 - [Architecture & Design](#architecture--design)
-  - [Core Consensus Engine (`raft/`)](#core-consensus-engine-raft)
-  - [Storage Engine & WAL (`storage/`)](#storage-engine--wal-storage)
-  - [RPC Protocol (`proto/`)](#rpc-protocol-proto)
-  - [HTTP API (`main.go`)](#http-api-maingo)
+  - [Core Consensus Engine (`backend/raft/`)](#core-consensus-engine-backendraft)
+  - [Storage Engine & WAL (`backend/storage/`)](#storage-engine--wal-backendstorage)
+  - [RPC Protocol (`backend/proto/`)](#rpc-protocol-backendproto)
+  - [HTTP API (`backend/httpapi/`)](#http-api-backendhttpapi)
   - [Web Dashboard & Process Manager (`web/`)](#web-dashboard--process-manager-web)
 - [Features](#features)
-- [Current Implementation Status](#current-implementation-status)
+- [Leader Election](#leader-election)
 - [Cluster Configuration & Topology](#cluster-configuration--topology)
 - [Getting Started](#getting-started)
   - [Prerequisites](#prerequisites)
@@ -32,8 +32,8 @@ A distributed, fault-tolerant key-value store built in Go implementing core comp
 This project implements a distributed consensus key-value store based on the Raft consensus protocol. It demonstrates how a multi-node cluster reliably replicates state across nodes, persists logs to disk via a Write-Ahead Log (WAL), safely commits state machine transitions through quorum consensus, and compacts history using log snapshots.
 
 The project consists of two major sub-systems:
-1. **Consensus & Storage Node Engine (Go)**: A high-performance Go application managing peer TCP connections, Protobuf RPC serialization, append-only disk logging with CRC validation, snapshots, and a RESTful client interface.
-2. **Cluster Visualizer & Manager (Next.js & React)**: A web dashboard that allows operators to launch, stop, monitor, and query cluster nodes in real time, inspect synchronized logs, verify key-value state matrices, and observe cluster consensus events.
+1. **Consensus & Storage Node Engine (Go, `backend/`)**: A high-performance Go application managing peer TCP connections, Protobuf RPC serialization, append-only disk logging with CRC validation, snapshots, and a RESTful client interface.
+2. **Cluster Visualizer & Manager (Next.js & React, `web/`)**: A web dashboard that allows operators to launch, stop, monitor, and query cluster nodes in real time, inspect synchronized logs, verify key-value state matrices, and observe cluster consensus events.
 
 ---
 
@@ -56,37 +56,45 @@ The project consists of two major sub-systems:
 |   |   Node 1 (Leader) |   TCP RPC    | Node 2 (Follower)|   |
 |   |  HTTP: :8001      |<------------>| HTTP: :8002      |   |
 |   |  TCP:  :7001      | AppendEntries| TCP:  :7002      |   |
-|   +-------------------+ InstallSnap- +------------------+   |
-|      |        |         shot            |         |         |
+|   +-------------------+ RequestVote  +------------------+   |
+|      |        |       InstallSnapshot   |         |         |
 |      v        v                         v         v         |
 |  [  WAL  ]  [ KV ]                  [  WAL  ]  [ KV ]       |
 |  (wal.log)  (State)                 (wal.log)  (State)      |
 +-------------------------------------------------------------+
 ```
 
-### Core Consensus Engine (`raft/`)
+### Core Consensus Engine (`backend/raft/`)
 
 - **NodeState (`raft/nodestate.go`)**: Central state container holding node identity, role (`leader`, `follower`, `candidate`), term, commit index, applied index, in-memory log entries, and the applied KV state machine.
+- **Candidate Operations (`runCandidate`)**:
+  - Increments the term, votes for itself, persists term and vote, and sends `RequestVote` RPCs to every peer.
+  - Becomes leader once a majority grants its vote; steps down if any reply or request carries a higher term, or if a valid leader's `AppendEntries`/`InstallSnapshot` arrives.
+  - Starts a new election in a higher term if its election timer fires without a result.
 - **Leader Operations (`runLeader`)**:
   - Periodically broadcasts heartbeat `AppendEntries` RPCs to all peers.
   - Accepts client mutations via `ClientCh`, assigns monotonically increasing log indices and terms, appends to the local WAL, and initiates parallel replication.
   - Maintains `nextIndex` and `matchIndex` per peer.
   - When an entry is replicated on a quorum (majority) of nodes, advances `CommitIndex`, applies the mutation to the local KV map, and responds to the waiting client request.
-  - Detects lagging followers and streams snapshot chunks if the follower requires entries already truncated by log compaction.
+  - On a rejected `AppendEntries`, backs `nextIndex` off using the follower's conflict term/index hint, and streams snapshot chunks when the follower needs entries already truncated by log compaction.
+  - Steps down to follower whenever it sees a higher term in a reply, a `RequestVote`, or an incoming `AppendEntries`/`InstallSnapshot`.
 - **Follower Operations (`runFollower`)**:
-  - Listens for incoming `AppendEntries` and `InstallSnapShot` RPCs.
-  - Validates term consistency and verifies log continuity matching `PrevLogIndex` and `PrevLogTerm`.
-  - Appends valid entries to the local WAL, updates `CommitIndex` according to the leader's commit level, and applies entries to the local KV map.
-  - Returns match/conflict indices to assist the leader in fast backtracking during log synchronization.
+  - Listens for incoming `AppendEntries`, `InstallSnapShot`, and `RequestVote` RPCs.
+  - Grants at most one vote per term, and only to a candidate whose log is at least as up to date as its own.
+  - Validates the term and checks the entry at `PrevLogIndex` against `PrevLogTerm`; on a mismatch it returns a conflict term/index so the leader can back off quickly.
+  - Truncates only conflicting suffixes, appends new entries to the local WAL, advances `CommitIndex` up to the last entry verified by the RPC, and applies entries to the local KV map.
+  - Starts an election if no valid leader message arrives before its election timer fires.
 - **Transport (`raft/transport.go`, `raft/helpers.go`)**:
   - Asynchronous TCP transport using length-prefixed binary framing (1-byte message type + 8-byte uint64 length + Protobuf payload).
-  - Background listener loop and connection reuse per peer.
+  - Background listener loop and connection reuse per peer, with a 5 s deadline per RPC.
 
-### Storage Engine & WAL (`storage/`)
+### Storage Engine & WAL (`backend/storage/`)
 
 - **Storage Layout (`storage/layout.go`)**:
   - Keeps isolated directory structures per process: `data/node-<id>-<port>/`.
   - Subdirectories include `wal/` (active log), `snapshots/` (compacted states), `sstable/`, and `config/` (`config.json`).
+- **Process Config (`storage/config.go`)**:
+  - Persists `currentTerm`, `votedFor`, and role to `config.json` with fsync and an atomic rename, so votes survive restarts.
 - **Write-Ahead Log (`storage/wal.go`)**:
   - Structured binary format with CRC32 checksums for every entry.
   - Immediate `fsync` support or buffered asynchronous writes.
@@ -97,17 +105,17 @@ The project consists of two major sub-systems:
   - Encodes point-in-time KV state and snapshot metadata (`LastIncludedIndex`, `LastIncludedTerm`).
   - Implements chunked streaming (`SnapshotChunk`) to send snapshots over TCP without memory exhaustion.
 
-### RPC Protocol (`proto/`)
+### RPC Protocol (`backend/proto/`)
 
 The wire format is defined via Protocol Buffers in `proto/serialization.proto`:
 - **`AppendEntriesArgs` / `AppendEntriesReply`**: Used for leader heartbeats, log entry replication, and log consistency checks.
 - **`InstallSnapShotArgs` / `InstallSnapShotReply`**: Used by the leader to stream snapshot chunks to lagging followers.
-- **`RequestVoteArgs` / `RequestVoteReply`**: Protocol buffer definitions reserved for Raft leader elections.
+- **`RequestVoteArgs` / `RequestVoteReply`**: Used by candidates to request votes during leader election.
 - **`KVPair` / `RaftLog`**: Internal structures representing log mutations (`PUT`, `DELETE`).
 
-### HTTP API (`main.go`)
+### HTTP API (`backend/httpapi/`)
 
-Each node exposes an HTTP REST server for external client interactions and health inspections:
+Each node (started from `backend/main.go`) exposes an HTTP REST server for external client interactions and health inspections:
 - Supports key-value manipulation (`/put`, `/get`, `/del`).
 - Write requests (`/put`, `/del`) must be directed to the leader; requests sent to followers return `503 Service Unavailable` with `node is not the leader`.
 - Exposes introspection endpoints (`/state`, `/events`) enabling visualizers to poll live status without mutating consensus state.
@@ -129,6 +137,7 @@ Each node exposes an HTTP REST server for external client interactions and healt
 
 ## Features
 
+- **Leader Election**: Followers that stop hearing from a leader start an election; candidates win with a majority of votes and step down on higher terms.
 - **Distributed Consensus Log Replication**: Leader accepts client commands, assigns indices, and replicates entries to followers via TCP.
 - **Quorum-based Commits**: Entries are marked committed only after successful replication to a majority ($N/2 + 1$) of nodes.
 - **Durable Write-Ahead Logging (WAL)**: All entries are written to disk with CRC32 integrity verification before replication ack.
@@ -140,14 +149,14 @@ Each node exposes an HTTP REST server for external client interactions and healt
 
 ---
 
-## Current Implementation Status
+## Leader Election
 
-> [!IMPORTANT]
-> **Leader Election is currently NOT implemented.**
->
-> - **Current Behavior**: Cluster node roles (`leader`, `follower`) are statically assigned at startup (e.g., Node 1 is initialized with `--role=leader`, and Nodes 2 through 5 are initialized with `--role=follower`).
-> - **Candidate State**: `runCandidate` currently serves as a fallback that sleeps and reverts to `follower`, allowing nodes to continue processing incoming `AppendEntries` RPCs without entering election loops or deadlocking.
-> - **Protocol Buffers**: While `RequestVoteArgs` and `RequestVoteReply` messages are declared in `proto/serialization.proto`, dynamic election voting and leader election triggers are left for future development.
+Cluster membership is static, but leadership is not: nodes elect a leader using `RequestVote` RPCs.
+
+- **Startup**: the web dashboard starts every node as a follower and lets the first election pick a leader. The `--role` flag still accepts `leader` to start a node as leader directly (useful for benchmarks), and `observer`, which is treated as `follower`.
+- **Election timeout**: deterministic rather than randomized: `2.5 s × the last digit of the node's TCP port` (N1 = 2.5 s, N2 = 5 s, …). N1 therefore normally wins the first election; stop it and the survivors elect a new leader.
+- **Heartbeats**: the leader sends `AppendEntries` every 500 ms.
+- **Safety**: one vote per term, the up-to-date-log check on votes, and term/vote persisted before replying.
 
 ---
 
@@ -155,13 +164,15 @@ Each node exposes an HTTP REST server for external client interactions and healt
 
 The default cluster configuration consists of 5 nodes:
 
-| Node ID | Role     | HTTP Port | TCP Port | Storage Directory            |
-|---------|----------|-----------|----------|------------------------------|
-| **1**   | Leader   | `:8001`   | `:7001`  | `data/node-1-7001`           |
-| **2**   | Follower | `:8002`   | `:7002`  | `data/node-2-7002`           |
-| **3**   | Follower | `:8003`   | `:7003`  | `data/node-3-7003`           |
-| **4**   | Follower | `:8004`   | `:7004`  | `data/node-4-7004`           |
-| **5**   | Follower | `:8005`   | `:7005`  | `data/node-5-7005`           |
+| Node ID | HTTP Port | TCP Port | Election Timeout | Storage Directory  |
+|---------|-----------|----------|------------------|--------------------|
+| **1**   | `:8001`   | `:7001`  | 2.5 s            | `data/node-1-7001` |
+| **2**   | `:8002`   | `:7002`  | 5 s              | `data/node-2-7002` |
+| **3**   | `:8003`   | `:7003`  | 7.5 s            | `data/node-3-7003` |
+| **4**   | `:8004`   | `:7004`  | 10 s             | `data/node-4-7004` |
+| **5**   | `:8005`   | `:7005`  | 12.5 s           | `data/node-5-7005` |
+
+The storage directory is created under the node process's working directory.
 
 ---
 
@@ -169,7 +180,7 @@ The default cluster configuration consists of 5 nodes:
 
 ### Prerequisites
 
-- **Go**: `1.22+` (configured with `go 1.26+` module settings)
+- **Go**: `1.26.4+` (as required by `backend/go.mod`)
 - **Node.js**: `v18.17+` or `v20+`
 - **npm** or compatible package manager
 
@@ -200,7 +211,8 @@ The web dashboard includes a built-in process manager that will automatically co
    ```
 
 5. From the dashboard:
-   - Click **Start All** to launch all five cluster nodes.
+   - Click **Start All** to launch all five cluster nodes; they start as followers and elect a leader within a few seconds.
+   - Stop the leader to watch the remaining nodes elect a new one.
    - Use the **Command Panel** to submit `PUT`, `GET`, and `DELETE` operations.
    - Observe real-time log replication in the **Log Matrix** and state convergence in the **KV Matrix**.
 
@@ -208,24 +220,18 @@ The web dashboard includes a built-in process manager that will automatically co
 
 ### Running Nodes Manually from CLI
 
-You can also run individual nodes directly from the command line:
+You can also run individual nodes directly from the command line. Run each in its own terminal from `backend/`; all start as followers and elect a leader:
 
 ```bash
-# Terminal 1: Launch Node 1 as Leader
-go run main.go --id=1 --http=:8001 --tcp=:7001 --role=leader
-
-# Terminal 2: Launch Node 2 as Follower
-go run main.go --id=2 --http=:8002 --tcp=:7002 --role=follower
-
-# Terminal 3: Launch Node 3 as Follower
-go run main.go --id=3 --http=:8003 --tcp=:7003 --role=follower
-
-# Terminal 4: Launch Node 4 as Follower
-go run main.go --id=4 --http=:8004 --tcp=:7004 --role=follower
-
-# Terminal 5: Launch Node 5 as Follower
-go run main.go --id=5 --http=:8005 --tcp=:7005 --role=follower
+cd backend
+go run . --id=1 --http=:8001 --tcp=:7001 --role=follower
+go run . --id=2 --http=:8002 --tcp=:7002 --role=follower
+go run . --id=3 --http=:8003 --tcp=:7003 --role=follower
+go run . --id=4 --http=:8004 --tcp=:7004 --role=follower
+go run . --id=5 --http=:8005 --tcp=:7005 --role=follower
 ```
+
+Use `GET /state` on any node to see which one is the current leader.
 
 ---
 
@@ -235,7 +241,7 @@ All requests accept and return JSON.
 
 ### 1. Write / Update Key (`POST /put`)
 Appends a `PUT` operation to the leader's log and waits for quorum commit before responding.
-*Must be sent to the current leader.*
+*Must be sent to the current leader (examples assume N1).*
 
 ```bash
 curl -X POST http://localhost:8001/put \
@@ -293,11 +299,11 @@ curl "http://localhost:8001/state?limit=50"
   "node": {
     "id": 1,
     "role": "leader",
-    "term": 0,
+    "term": 1,
     "commitIndex": 3,
     "appliedIndex": 3,
     "lastIndex": 3,
-    "lastTerm": 0,
+    "lastTerm": 1,
     "httpAddr": ":8001",
     "tcpAddr": ":7001",
     "kvCount": 1
@@ -307,7 +313,7 @@ curl "http://localhost:8001/state?limit=50"
     "matchIndex": { ":7002": 3, ":7003": 3, ":7004": 3, ":7005": 3 }
   },
   "log": [
-    { "index": 1, "term": 0, "command": "PUT", "key": "greeting", "value": "hello world", "committed": true }
+    { "index": 1, "term": 1, "command": "PUT", "key": "greeting", "value": "hello world", "committed": true }
   ],
   "kv": {
     "greeting": "hello world"
@@ -328,39 +334,39 @@ curl "http://localhost:8001/events?since=0&limit=10"
 
 ```
 raft/
-|-- data/                         # Persistent storage directories for cluster nodes
-|   |-- node-1-7001/
-|   |   |-- config/config.json    # Persisted node metadata (term, role, ports)
-|   |   |-- snapshots/            # Compacted log snapshots
-|   |   `-- wal/wal.log           # Write-ahead log file
-|   `-- ...
-|-- proto/                        # Protobuf definitions & generated Go code
-|   |-- helpers.go
-|   |-- serialization.pb.go
-|   `-- serialization.proto
-|-- raft/                         # Core Raft consensus engine
-|   |-- events.go                 # Consensus event bus & audit tracking
-|   |-- helpers.go                # Framing, message types, network serialization
-|   |-- nodestate.go              # Main consensus state machine & event loops
-|   |-- nodestate_test.go         # Consensus unit and integration tests
-|   |-- status.go                 # JSON status response models for monitoring
-|   `-- transport.go              # TCP socket transport & connection management
-|-- storage/                      # Persistence engine
-|   |-- config.go                 # Configuration persistence & serialization
-|   |-- layout.go                 # Directory layout management
-|   |-- layout_test.go            # Layout tests
-|   |-- wal.go                    # Write-ahead log with CRC32 & snapshotting
-|   `-- wal_test.go               # WAL tests
+|-- backend/                      # Go module (`module raft`)
+|   |-- cmd/loadgen/              # HTTP load generator used for the Performance numbers
+|   |-- httpapi/server.go         # HTTP REST handlers (/put, /get, /del, /state, /events)
+|   |-- proto/                    # Protobuf definitions & generated Go code
+|   |   |-- helpers.go
+|   |   |-- serialization.pb.go
+|   |   `-- serialization.proto
+|   |-- raft/                     # Core Raft consensus engine
+|   |   |-- appendentries_test.go # AppendEntries receiver rules & leader step-down tests
+|   |   |-- events.go             # Consensus event bus & audit tracking
+|   |   |-- helpers.go            # Framing, message types, network serialization
+|   |   |-- nodestate.go          # Role loops (follower/candidate/leader), election, replication
+|   |   |-- status.go             # JSON status response models for monitoring
+|   |   `-- transport.go          # TCP socket transport & connection management
+|   |-- storage/                  # Persistence engine
+|   |   |-- config.go             # Term/vote/role persistence (config.json)
+|   |   |-- layout.go             # Directory layout management
+|   |   `-- wal.go                # Write-ahead log with CRC32 & snapshotting
+|   |-- tests/                    # Cluster, HTTP, replication, snapshot & storage tests
+|   |-- go.mod
+|   |-- go.sum
+|   `-- main.go                   # Flag parsing and node bootstrap
+|-- data/                         # Per-node storage (created at runtime)
+|   `-- node-<id>-<tcpPort>/
+|       |-- config/config.json    # Persisted term, vote, role and ports
+|       |-- snapshots/            # Compacted log snapshots
+|       `-- wal/wal.log           # Write-ahead log file
 |-- web/                          # Next.js interactive web visualizer
 |   |-- app/                      # Next.js App Router (pages and API routes)
 |   |-- components/               # React UI components (Dashboard, Matrices, Controls)
 |   |-- lib/                      # Node.js process manager, types, and cluster client
 |   |-- package.json
 |   `-- tsconfig.json
-|-- go.mod
-|-- go.sum
-|-- main.go                       # Server bootstrap and HTTP REST handler
-|-- main_test.go                  # End-to-end HTTP and consensus tests
 `-- README.md
 ```
 
@@ -368,10 +374,11 @@ raft/
 
 ## Testing
 
-Run the full Go test suite covering consensus loops, snapshot streaming, log hydration, and WAL storage:
+Run the full Go test suite (consensus loops, AppendEntries receiver rules, leader step-down, snapshot streaming, log hydration, and WAL storage) from `backend/`:
 
 ```bash
-go test -v ./...
+cd backend
+go test ./...
 ```
 
 ---
